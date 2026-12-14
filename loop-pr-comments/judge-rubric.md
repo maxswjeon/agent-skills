@@ -26,8 +26,10 @@ The loop's oracle counted them; don't recount.
 Run first:
 
 ```bash
-python3 -I "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/loop-pr-comments/judge-features.py" <owner/repo> <n> <train_start>
+python3 -I "<dir>/judge-features.py" <owner/repo> <n> <train_start>   # `python` where python3 doesn't run (Windows)
 ```
+
+`<dir>` is the directory this rubric is in (you were given its absolute path).
 
 It prints `window_findings`, `window_p1`, `md_share` (share of window findings on `.md`
 files, unrounded; `md_findings` is the count), `file_spread` and `top_files` for the 5
