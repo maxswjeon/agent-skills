@@ -1,11 +1,13 @@
-# usage: python3 -I judge-features.py OWNER/REPO NUMBER [TRAIN_START_ISO]
+# usage: python3 -I judge-features.py OWNER/REPO NUMBER [TRAIN_START_ISO]   (python on Windows)
 #   -> JSON of the review-train features at the latest 5-round checkpoint.
 #   TRAIN_START_ISO is the oracle's train_start; rounds before it belong to an earlier train.
 import json, os, re, subprocess, sys, collections
 from datetime import datetime
-# gh through address-pr-comments/bin/gh, which files each request into the call log
-GH=os.path.join(os.path.dirname(os.path.realpath(__file__)),'..','address-pr-comments','bin','gh')
-GH=GH if os.access(GH,os.X_OK) else 'gh'
+# gh through address-pr-comments/gh.py, which files each request into the call log
+sys.path.insert(0,os.path.join(os.path.dirname(os.path.realpath(__file__)),'..','address-pr-comments'))
+import gh
+gh.set_context('judge-features.py',sys.argv[1:])
+for s_ in (sys.stdout,sys.stderr): s_.reconfigure(encoding='utf-8',newline='\n')
 repo,num=sys.argv[1],int(sys.argv[2]); o,n=repo.split('/')
 since=sys.argv[3] if len(sys.argv)>3 and sys.argv[3] not in ('','null') else None
 BOT='chatgpt-codex-connector'
@@ -18,16 +20,18 @@ QC='''query($o:String!,$n:String!,$num:Int!,$c:String){repository(owner:$o,name:
 def pages(q,key):
     out=[];c=None;pr=None
     while True:
-        a=[GH,'api','graphql','-f',f'query={q}','-f',f'o={o}','-f',f'n={n}','-F',f'num={num}']+(['-f',f'c={c}'] if c else [])
-        pr=json.loads(subprocess.run(a,capture_output=True,text=True,check=True).stdout)['data']['repository']['pullRequest']
+        a=['api','graphql','-f',f'query={q}','-f',f'o={o}','-f',f'n={n}','-F',f'num={num}']+(['-f',f'c={c}'] if c else [])
+        r=gh.run(a)
+        if r.rc: raise subprocess.CalledProcessError(r.rc,['gh']+a,r.out,r.err)
+        pr=json.loads(r.out)['data']['repository']['pullRequest']
         out+=pr[key]['nodes']
         if not pr[key]['pageInfo']['hasNextPage']: return out,pr
         c=pr[key]['pageInfo']['endCursor']
 ts=lambda s: datetime.fromisoformat(s.replace('Z','+00:00'))
-# same normalization and clean-reply phrase as pr-state.sh, so both count the same rounds
+# same normalization and clean-reply phrase as pr_state.py, so both count the same rounds
 au=lambda a:(a or {}).get('login','').lower().removesuffix('[bot]')
 revs,pr=pages(Q,'reviews'); threads,_=pages(QT,'reviewThreads'); comments,_=pages(QC,'comments')
-# Same rule as pr-state.sh: sort reviews and clean replies together; a row < 300s after the
+# Same rule as pr_state.py: sort reviews and clean replies together; a row < 300s after the
 # previous row joins its round (chained). A round is "clean" only if it holds no review.
 since_t=ts(since) if since else None
 ev=sorted([(ts(r['submittedAt']),False,r['id']) for r in revs if au(r['author'])==BOT and r['submittedAt']]+
