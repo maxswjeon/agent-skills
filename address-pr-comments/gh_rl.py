@@ -633,6 +633,13 @@ def self_test():
         if got == want: print(f'ok   {label}')
         else: print(f"FAIL {label}: got {got!r}, want {want!r}"); rc = 1
 
+    import gh as _gh
+    hint = (b'gh: Not Found (HTTP 404)\nhint: if you need to wait for this pull request, use this instead of polling:\n'
+            b'    gh event listen --resource X\n  - It prints the first event\n')
+    e('polling hint dropped', _gh.drop_hint(hint), b'gh: Not Found (HTTP 404)\n')
+    e('polling hint dropped under debug', _gh.strip_debug(b'* Request at 1\n* Request took 2\n' + hint),
+      b'gh: Not Found (HTTP 404)\n')
+    e('other hints kept', _gh.drop_hint(b'hint: something else\n  indented\n'), b'hint: something else\n  indented\n')
     e('primary (REST)', rl_kind('gh: API rate limit exceeded for user ID 1. (HTTP 403)'), 'primary')
     e('primary (GraphQL)', rl_kind('GraphQL: API rate limit already exceeded for user ID 1.'), 'primary')
     e('secondary', rl_kind('You have exceeded a secondary rate limit. (HTTP 403)'), 'secondary')

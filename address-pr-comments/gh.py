@@ -83,11 +83,25 @@ def real_gh():
     return [p] if p else None
 
 
-def strip_debug(raw):
-    """gh's stderr under GH_DEBUG=api → what plain gh prints. A depth, not a flag: concurrent
-    requests (gh pr checks) overlap their blocks."""
-    out, d = [], 0
+def drop_hint(raw):
+    """Drop the "hint: … instead of polling:" block (and its indented lines) that gh ≥ 2.105
+    prints on every PR-touching call; callers that read stderr as data would choke on it."""
+    out, h = [], False
     lines = raw.split(b'\n')
+    if lines and lines[-1] == b'': lines.pop()
+    for ln in lines:
+        s = ln.rstrip(b'\r')
+        if h and s[:1] in (b' ', b'\t'): continue
+        h = s.startswith(b'hint: ') and s.endswith(b'instead of polling:')
+        if not h: out.append(ln + b'\n')
+    return b''.join(out)
+
+
+def strip_debug(raw):
+    """gh's stderr under GH_DEBUG=api → what plain gh prints, minus the polling hint. A depth,
+    not a flag: concurrent requests (gh pr checks) overlap their blocks."""
+    out, d = [], 0
+    lines = drop_hint(raw).split(b'\n')
     if lines and lines[-1] == b'': lines.pop()
     for ln in lines:
         s = ln.rstrip(b'\r')
@@ -134,7 +148,7 @@ def run(args, *, timeout=None, input=None, caller=None):
     else:
         rc, out, raw, log, t0, t1 = _exec_input(args, input.encode() if isinstance(input, str) else input,
                                                 timeout)
-    err = strip_debug(raw) if log else raw
+    err = strip_debug(raw) if log else drop_hint(raw)
     if log:
         gh_log.log_call(raw, rc, t0, t1, list(args), SCRIPT,
                         caller or CALLER or os.environ.get('GH_LOG_CALLER'))
@@ -151,7 +165,7 @@ def _exec_input(args, data, timeout):
 def main(argv):
     """CLI: stdin and stdout pass straight through; stderr comes back without debug blocks."""
     rc, _, raw, log, t0, t1 = _exec(argv, stdin=None, stdout=None, timeout=None)
-    err = strip_debug(raw) if log else raw
+    err = strip_debug(raw) if log else drop_hint(raw)
     if err:
         sys.stderr.buffer.write(err); sys.stderr.flush()
     if log:
