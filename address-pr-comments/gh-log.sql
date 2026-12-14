@@ -1,4 +1,4 @@
--- gh-log.sql — the GitHub call log that bin/gh writes through gh-log.py.
+-- gh-log.sql — the GitHub call log that gh.py writes through gh_log.py.
 --
 -- invocations   one gh process (a ghx call, `gh pr checks`, an ETag probe, …)
 -- requests      one HTTP exchange inside it: each page of --paginate, each call gh pr checks makes
@@ -18,9 +18,10 @@ CREATE TABLE IF NOT EXISTS invocations (
   started_at  TEXT    NOT NULL,   -- UTC, ISO 8601
   duration_ms REAL    NOT NULL,
   session     TEXT,               -- CLAUDE_CODE_SESSION_ID
-  script      TEXT,               -- the script that ran gh: pr-state.sh, pr-ops.sh, pr-report.sh, judge-features.py; NULL = the agent
-  command     TEXT,               -- the outermost script command the agent ran, e.g. "pr-ops.sh sync --loop"
-  caller      TEXT,               -- GH_LOG_CALLER: the bash function that called ghx
+  script      TEXT,               -- the script that ran gh: pr_state.py, pr_ops.py, pr_report.py, judge-features.py; NULL = the agent
+                                  -- (rows from the bash version say pr-state.sh, pr-ops.sh, pr-report.sh)
+  command     TEXT,               -- the outermost script command the agent ran, e.g. "pr_ops.py sync --loop"
+  caller      TEXT,               -- the function that called ghx (GH_LOG_CALLER overrides)
   repo        TEXT,
   pr          INTEGER,
   argv        TEXT    NOT NULL,   -- JSON array; -f/-F/-H/--body values dropped
