@@ -239,7 +239,7 @@ def lex(text, env=None):
             if st['delim']:
                 pending.append((st['word'], st['delim'], st['quoted']))
                 st['delim'] = None
-            toks.append(('w', st['word'], st['subs']))
+            toks.append(('w', st['word'], st['subs'], st['quoted']))
         st['word'], st['subs'], st['quoted'] = None, [], False
 
     def known(j):
@@ -332,7 +332,7 @@ def lex(text, env=None):
         elif c in '<>' and text.startswith('(', i + 1):
             j = match_paren(text, i + 1)
             flush()
-            toks.append(('w', text[i:j + 1], [text[i + 2:j]]))
+            toks.append(('w', text[i:j + 1], [text[i + 2:j]], False))
             i = j + 1
         elif c in '|&;<>()\n':
             op = OPS.match(text, i).group()
@@ -370,6 +370,7 @@ def lex(text, env=None):
 class Cmd:
     def __init__(self):
         self.words, self.subs, self.docs, self.redirs = [], [], [], []   # subs: (word index or -1, text)
+        self.quoted = []                                 # per word: did quoting keep it from splitting
         self.redirected = False
         self.sub = False                                 # inside ( ... ): a subshell
         self.stdin = False                               # input redirected: <, <<, <<<
@@ -400,6 +401,7 @@ def split_env(c):
                 except ValueError:
                     new = unlit(op).split()
                 c.words = w[:j] + new + w[j + n:]
+                c.quoted = c.quoted[:j] + [False] * len(new) + c.quoted[j + n:]
                 shift = len(new) - n
                 c.subs = [(k if k < j else j if k < j + n else k + shift, sub) for k, sub in c.subs]
                 return
@@ -508,6 +510,7 @@ def assemble(toks, docs):
             continue
         c.subs += [(len(c.words), x) for x in t[2]]
         c.words.append(t[1])
+        c.quoted.append(t[3] if len(t) > 3 else False)
     close_pl(None)
     return out
 
@@ -1303,6 +1306,8 @@ def keeps_lines(name, args):
         for a in args:
             if a in ('--only-matching', '--count', '--files-with-matches', '--files-without-match'):
                 return False
+            if a.startswith(('--color=', '--colour=')) and a.split('=', 1)[1] == 'always':
+                return False                             # escape codes inside the matched text
             if a.startswith('-') and not a.startswith('--'):
                 for ch in a[1:]:
                     if ch in 'ocLl':
@@ -1503,13 +1508,15 @@ def subst_sink(cmd, wi, idx, name, lead, loopc=None, funcs=None):
     w = cmd.words
     if name and wi > idx and wi >= 0 and is_killer(name, w[idx + 1:]):
         return 'killcmd'                                 # a kill is a kill, in a loop condition too
-    if funcs and idx is not None and wi > idx >= 0 and w[idx] in funcs and pls_kill_args(funcs[w[idx]]):
+    if (funcs and idx is not None and wi > idx >= 0 and w[idx] in funcs
+            and pls_kill_args(funcs[w[idx]], arg_binding(cmd, idx + 1, wi, 1))):
         return 'killcmd'                                 # f() { kill "$@"; }; f $(pgrep ...)
     if name in SHELLS and wi > idx >= 0:                 # sh -c 'kill "$@"' _ $(pgrep ...)
         a = w[idx + 1:]
         text = shell_c(name, a)
-        if text is not None and wi > idx + 1 + a.index(text) and script_kills_args(unlit(text)):
-            return 'killcmd'
+        ti = idx + 1 + a.index(text) if text is not None else None
+        if ti is not None and wi > ti and script_kills_args(unlit(text), arg_binding(cmd, ti + 1, wi, 0)):
+            return 'killcmd'                             # $0 is the first word after the script
     if loopc is not None:
         found = None
         if name == 'kill' and kill_zero(w[idx + 1:]):
@@ -1605,6 +1612,18 @@ def depends_on_input(c):
     return not stage_operands(n, a)
 
 
+def prints_per_line(c, name, args):
+    """True when this stage prints a variable's PIDs one per line: printf '%s\n' ..., or echo "$v"
+    quoted (unquoted, echo joins them with spaces on one line)."""
+    if name == 'printf':
+        fmt = next((x for x in args if not x.startswith('-')), '')
+        return '\\n' in fmt or '\n' in fmt
+    if name == 'echo':
+        qs = c.quoted + [False] * (len(c.words) - len(c.quoted))
+        return all(q for wd, q in zip(c.words, qs) if re.search(r'\$\{?[A-Za-z_]', wd))
+    return False
+
+
 def guards_of(pl, self_text, sep):
     """Guards pl sets up for the command an && (or || for an equality test) puts after it."""
     out = []
@@ -1683,21 +1702,39 @@ def snippet(f, text):
     return short(text[max(0, s - 30):e + 30], 90)
 
 
-def script_kills_args(text):
+def script_kills_args(text, binding=None):
     """True when a shell script passes its positional arguments ("$@", $*, $1 ...) to a kill."""
     try:
-        return pls_kill_args(parse(text))
+        return pls_kill_args(parse(text), binding)
     except (ValueError, IndexError):
         return False
 
 
-def pls_kill_args(pls):
-    """True when parsed commands (a script, a function body) pass "$@", $* or $N to a kill."""
+def arg_binding(cmd, first, wi, base):
+    """Which positional parameters word wi of cmd fills, when cmd's arguments from word `first`
+    on become $base, $base+1, ...: ('eq', N) for one quoted word, ('ge', N) when it may split
+    into several, None when an unquoted expansion before it may shift it."""
+    qs = cmd.quoted + [False] * (len(cmd.words) - len(cmd.quoted))
+    if any(not qs[k] and re.search(r'\$|`', cmd.words[k]) for k in range(first, wi)):
+        return None
+    return ('eq' if qs[wi] else 'ge', base + wi - first)
+
+
+def pls_kill_args(pls, binding=None):
+    """True when parsed commands (a script, a function body) pass "$@", $*, or the $N that
+    binding ('eq'|'ge', N) names (any $N when binding is None), to a kill."""
     for p2 in pls:
         for c2 in p2:
             i2, n2, _ = resolve(c2.words)
-            if n2 and is_killer(n2, c2.words[i2 + 1:]) and re.search(r'\$(\{?[@*1-9])', ' '.join(c2.words)):
+            if not (n2 and is_killer(n2, c2.words[i2 + 1:])):
+                continue
+            text = ' '.join(c2.words)
+            if re.search(r'\$\{?[@*]', text):
                 return True
+            for m in re.finditer(r'\$\{?(\d+)', text):
+                n = int(m.group(1))
+                if binding is None or (n == binding[1] if binding[0] == 'eq' else n >= binding[1]):
+                    return True
     return False
 
 
@@ -1872,6 +1909,26 @@ def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None, ctx=Non
         analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx, subshell)
 
 
+def subst_env(pls, env):
+    """A copy of parsed commands with each $NAME whose literal value env knows put in, as the
+    shell expands it (a quoted-literal $ is LIT, so it is left alone)."""
+    def sub(wd):
+        return re.sub(r'\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))',
+                      lambda m: env.get(m.group(1) or m.group(2), m.group(0)), wd)
+    out = Parsed()
+    for pl in pls:
+        np = Pipeline()
+        np.sep = pl.sep
+        for c in pl:
+            nc = Cmd()
+            nc.__dict__.update(c.__dict__)
+            nc.words, nc.redirs = [sub(x) for x in c.words], [sub(x) for x in c.redirs]
+            np.append(nc)
+        out.append(np)
+    out.funcs = getattr(pls, 'funcs', {})
+    return out
+
+
 def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, subshell=False, funcs=None):
     funcs = funcs if funcs is not None else getattr(pipelines, 'funcs', {})
     single = (own is not None and len(pipelines) == 1 and len(pipelines[0]) == 1
@@ -1931,7 +1988,10 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             if name == 'export' or (name in DECLARERS and any(a[:1] == '-' and 'x' in a for a in args)):
                 ctx.exported |= {m.group(1) for m in (re.match(r'([A-Za-z_]\w*)(=|$)', a) for a in args if a[:1] != '-') if m}
             if cmd.words[idx] in funcs and depth < 12:   # a function runs its body here, in this shell
-                analyze_parsed(funcs[cmd.words[idx]], full, scan, depth + 1, sink, None, env, ctx, subshell, funcs)
+                body = funcs[cmd.words[idx]]
+                for e in [dict(env or {}, **x) for x in literal_envs(body)] or [env]:
+                    analyze_parsed(subst_env(body, e) if e else body, full, scan, depth + 1, sink, None, e, ctx,
+                                   subshell, funcs)
             if name in ('break', 'exit', 'return'):     # a way out of the loops around it
                 n = int(args[0]) if name == 'break' and args[:1] and args[0].isdigit() else 1
                 for c in bodies:
@@ -1963,7 +2023,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                         analyze(doc, ['bash -c ' + unlit(remote)] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
                 lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc, ctx)
-        refs, drop_self = set(), False                   # variables printed into this pipeline so far
+        refs, drop_self, per_line = set(), False, False  # variables printed into this pipeline so far
         for k, c in enumerate(pl):
             i2, n2, _ = resolve(c.words)
             a2 = c.words[i2 + 1:] if n2 else []
@@ -1975,9 +2035,12 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             elif n2 == 'read' and refs and read_var(a2):  # echo "$pids" | while read p
                 scan.aliases += [(ctx, v, read_var(a2)) for v in refs]
             fs2 = filters(n2, a2) if n2 and refs else None
-            if isinstance(fs2, tuple) and fs2[1].keeps(SELF_PID):   # grep -v $$ over printed PIDs
+            if per_line and isinstance(fs2, tuple) and fs2[1].keeps(SELF_PID):   # grep -v $$, one PID a line
                 drop_self = True
-            refs |= set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.words + c.redirs)))
+            named = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.words + c.redirs)))
+            if named and not refs:
+                per_line = prints_per_line(c, n2, a2)
+            refs |= named
         if loopc is not None:
             loopc.vals.append(loopc.cur)
             if last:                                     # judged at its done, once the body is read
@@ -2335,6 +2398,19 @@ CASES = [
     ('allow', "pkill -f $'[w]orker.py'"),
     ('allow', "pkill -f $'worker\\x2epy'"),        # decodes to worker.py; the shell's line holds \x2e
     ('deny', "pkill -f $'\\x77orker.py'; echo worker.py"),   # decoded, then matched by the plain name
+    # review round 15 (PR #3)
+    ('deny', 'pids=$(pgrep -f worker.py); echo $pids | grep -vx "$$" | xargs -r kill'),
+    ('allow', 'pids=$(pgrep -f worker.py); echo "$pids" | grep -vx "$$" | xargs -r kill'),
+    ('allow', """pids=$(pgrep -f worker.py); printf '%s\\n' $pids | grep -vx "$$" | xargs -r kill"""),
+    ('warn', """bash -c 'kill "$1"' _ 1234 "$(pgrep -f worker.py)\""""),
+    ('deny', """bash -c 'kill "$2"' _ 1234 "$(pgrep -f worker.py)\""""),
+    ('warn', """bash -c 'kill "$1"' _ 1234 $(pgrep -f worker.py)"""),   # splitting only fills $2 and on
+    ('deny', """bash -c 'kill "$3"' _ 1234 $(pgrep -f worker.py)"""),
+    ('deny', """bash -c 'kill "$1"' _ $X "$(pgrep -f worker.py)\""""),
+    ('warn', 'stop() { kill "$1"; }; stop 1234 "$(pgrep -f worker.py)"'),
+    ('deny', 'stop() { kill "$2"; }; stop 1234 "$(pgrep -f worker.py)"'),
+    ('deny', 'cleanup() { PAT=worker.py; pkill -f "$PAT"; }; cleanup'),
+    ('deny', "ps -eo pid=,args= | grep --color=always work | grep -v worker.py | awk '{print $1}' | xargs -r kill"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
