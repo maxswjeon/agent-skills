@@ -254,7 +254,7 @@ def _int(s):
     except (TypeError, ValueError): return None
 
 
-_PASS = {'ghx', 'api', 'cget', 'cget_all', '<lambda>'}   # the bash caller names: snapshot, probe_moved, main…
+_PASS = {'ghx', 'cget', 'cget_all', '<lambda>'}   # the bash caller names: snapshot, probe_moved, main…
 
 
 def ghx(*args, no_wait=False):

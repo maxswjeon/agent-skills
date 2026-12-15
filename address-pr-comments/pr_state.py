@@ -9,8 +9,8 @@ Options:
   --interval N            base poll seconds (default 5). Each poll is a cached conditional
                           probe (free when nothing moved); a change re-reads only what
                           moved, and a full snapshot runs every PR_STATE_FULL_EVERY s
-                          (300). The interval stretches as the
-                          shared rate-limit budget drains (gh_rl.py rl_interval).
+                          (300). The interval stretches as the shared rate-limit
+                          budget drains (gh_rl.py rl_interval).
   --timeout N             give up waiting after N seconds (default 1800 = 30 min; the
                           caller re-checks and re-queues while the wait is legitimate —
                           some reviews take hours)
