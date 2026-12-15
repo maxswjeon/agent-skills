@@ -85,7 +85,7 @@ SSH_ARG = set('BbcDEeFIiJLlmOoPpQRSWw')
 PG_ARG_SHORT = set('dgGPstuUFrqO')
 PG_ARG_LONG = {'delimiter', 'pgroup', 'group', 'parent', 'session', 'terminal', 'euid', 'uid',
                'pidfile', 'signal', 'ns', 'nslist', 'cgroup', 'env', 'older', 'queue', 'runstates'}
-PG_RESTRICT_LONG = {'parent', 'pgroup', 'session', 'terminal', 'pidfile', 'cgroup'}
+PG_RESTRICT_LONG = {'parent', 'pidfile'}    # -g/-s/-t/--cgroup may select the shell's own group
 PS_ARG_LONG = {'pid', 'ppid', 'sid', 'quick-pid', 'tty', 'format', 'sort', 'cols', 'columns',
                'rows', 'width', 'group', 'Group', 'user', 'User', 'pgrp'}
 PS_SELECT_LONG = {'pid', 'ppid', 'sid', 'quick-pid', 'tty', 'pgrp'}
@@ -663,7 +663,7 @@ def pgrep_spec(args):
                 elif ch == 'v':
                     return None
                 elif ch in PG_ARG_SHORT:
-                    if ch in 'PgstF':
+                    if ch in 'PF':                       # children of a PID, a pidfile
                         s['restricted'] = True
                     if q == len(body) - 1:
                         j += 1
@@ -1092,13 +1092,15 @@ class Scan:
             return 'warn'
         for k in kills:
             cands = h.cands
-            for kind, v, x in k.guards:
+            for g in k.guards:
+                kind, v, x = g[:3]
                 if v != var:
                     continue
                 if kind == 'self' and not h.pipe:        # a piped loop runs in a subshell: $$ is not it
                     cands = [c for c in cands if c[1] != x]
-                elif kind == 'check':
-                    cands = [c for c in cands if all(f.keeps(c[1]) for f in x)]
+                elif kind == 'check':                    # what the check's ps prints of each candidate
+                    row = (lambda t: Row(ps_fields(g[3], t), t)) if g[3] is not None else (lambda t: t)
+                    cands = [c for c in cands if all(f.keeps(row(c[1])) for f in x)]
             if any(not is_peer(lab) for lab, _ in cands):
                 return 'deny'
         return 'allow'
@@ -1118,12 +1120,13 @@ class Cond:
     list is forced to the value that keeps it going; its lookups are judged once it is read."""
     def __init__(self, kw):
         self.kw, self.vals, self.ops, self.hits, self.cur = kw, [], [], [], None
+        self.depth, self.opened, self.exits = 0, False, False   # the body: do ... done nesting, a way out
 
     def settle(self):
         v = self.vals[0] if self.vals else None
         for op, x in zip(self.ops, self.vals[1:]):
             v = AND(v, x) if op == '&&' else OR(v, x)
-        endless = v is True if self.kw == 'while' else v is False
+        endless = (v is True if self.kw == 'while' else v is False) and not self.exits
         for h in self.hits:
             h.how = 'loop' if endless else 'status'
 
@@ -1141,6 +1144,8 @@ def subst_sink(cmd, wi, idx, name, lead, loopc=None):
     """Where the output of a substitution in word wi of cmd goes. In a loop condition (loopc) it
     is ('cond', loopc, status) when cmd's status follows from a self-match."""
     w = cmd.words
+    if name and wi > idx and wi >= 0 and is_killer(name, w[idx + 1:]):
+        return 'killcmd'                                 # a kill is a kill, in a loop condition too
     if loopc is not None:
         found = None
         if name == 'kill' and w[idx + 1:idx + 2] == ['-0']:
@@ -1194,14 +1199,22 @@ def guards_of(pl, self_text, sep):
                     var = m.group(1)
                     break
         if var:
+            fields = None
+            if n0 == 'ps':
+                _, full, fields = ps_spec(pl[0].words[i0 + 1:])
+                if fields is None and not full:
+                    fields = ['?', '?', '?', 'comm']    # ps -p PID: PID TTY TIME CMD (the name)
             fs_all = []
             for c in pl[1:]:
                 i2, n2, _ = resolve(c.words)
-                fs = filters(n2, c.words[i2 + 1:]) if n2 else None
+                a2 = c.words[i2 + 1:] if n2 else []
+                fs = filters(n2, a2) if n2 else None
                 if isinstance(fs, list):
                     fs_all += fs
+                if not (n2 and keeps_lines(n2, a2)):
+                    break                                # later stages see rewritten lines
             if fs_all:
-                out.append(('check', var, fs_all))
+                out.append(('check', var, fs_all, fields))
     return out
 
 
@@ -1261,7 +1274,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
             view = lambda t: Row([None, nm(t)], nm(t))
         # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
     filtered, how, pipe = False, None, False
-    for c in pl[k + 1:]:
+    stages = [] if name == 'pkill' and is_killer(name, args) else pl[k + 1:]   # pkill signals by itself
+    for c in stages:
         i2, n2, _ = resolve(c.words)
         a2 = c.words[i2 + 1:] if n2 else []
         if n2 and is_killer(n2, a2):
@@ -1347,6 +1361,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
     chain = []                                           # guards an && or || hands to the next pipeline
     branch = []                                          # guards of each enclosing if ...; then branch
     cond_if = loopc = None                               # reading the condition of an if / of a loop
+    bodies = []                                          # loops whose body is being read, to the done
     or_seen, prev = False, None                          # an || earlier in this and-or list
     for pl in pipelines:
         w0 = pl[0].words[0] if pl and pl[0].words else ''
@@ -1355,6 +1370,14 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
         elif w0 in ('else', 'elif') and branch:
             branch[-1] = []                              # else runs when the check failed
         lead0 = resolve(pl[0].words)[2] if pl else []
+        for c in bodies:                                 # do ... done nesting below each pending loop
+            if 'do' in lead0:
+                c.depth, c.opened = c.depth + 1, True
+            if w0 == 'done':
+                c.depth -= 1
+        for c in [c for c in bodies if c.opened and c.depth <= 0]:
+            c.settle()
+            bodies.remove(c)
         start = prev not in ('&&', '||')                 # pl starts an and-or list
         if set(lead0) & {'if', 'elif'}:                  # a condition list starts here, even after &&
             cond_if, chain, start = ('elif' if 'elif' in lead0 else 'if'), [], True
@@ -1375,6 +1398,11 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
             if name is None:
                 continue
             args, argv = cmd.words[idx + 1:], cmd.words[idx:]
+            if name in ('break', 'exit', 'return'):     # a way out of the loops around it
+                n = int(args[0]) if name == 'break' and args[:1] and args[0].isdigit() else 1
+                for c in bodies:
+                    if name != 'break' or n >= c.depth:
+                        c.exits = True
             parents = [' '.join(cmd.words[j:]) for j in range(idx) if cmd_name(cmd.words[j]) in PARENT_WRAPPERS]
             if any(cmd_name(cmd.words[j]) == 'exec' for j in range(idx)):
                 near = [t for t in here if t != self_text] + parents     # exec replaces this shell
@@ -1400,8 +1428,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
                 lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc)
         if loopc is not None:
             loopc.vals.append(loopc.cur)
-            if last:
-                loopc.settle()
+            if last:                                     # judged at its done, once the body is read
+                bodies.append(loopc)
                 loopc = None
             else:
                 loopc.ops.append(pl.sep)
@@ -1419,6 +1447,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
                     branch.append(g)
             chain, cond_if = [], None
         prev = pl.sep
+    for c in bodies + ([loopc] if loopc is not None else []):
+        c.settle()                                       # a loop left open at the end of the text
 
 
 DENY_FIX = (
@@ -1653,6 +1683,18 @@ CASES = [
     ('deny', "cd /tmp && while kill -0 $(pgrep -f jest | head -1) 2>/dev/null; do sleep 5; done"),
     ('deny', "cd /tmp && until ! pgrep -f worker.py >/dev/null; do sleep 5; done"),
     ('deny', "while pgrep -af worker.py | grep -q worker; do sleep 5; done"),
+    # review round 5 (PR #3)
+    ('deny', "pkill -g 0 -f worker.py"),
+    ('deny', "pkill -s 0 -f worker.py"),
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o pid= | grep -qv bash && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep -qv bash && kill "$p"; done"""),
+    ('deny', "while kill $(pgrep -f worker.py); do sleep 1; done"),
+    ('warn', """attempts=0; while pgrep -f worker.py >/dev/null; do attempts=$((attempts+1)); [ "$attempts" -ge 3 ] && break; done"""),
+    ('deny', "while pgrep -f worker.py >/dev/null; do for i in 1 2; do break; done; sleep 1; done"),
+    ('warn', "while pgrep -f worker.py >/dev/null; do for i in 1 2; do break 2; done; done"),
+    ('warn', "until ! pgrep -f worker.py >/dev/null; do sleep 1; [ -f stop ] && exit 1; done"),
+    ('deny', "pkill -f worker.py | grep -v $$"),
+    ('deny', "pkill -e -f worker.py | grep -v bash"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
