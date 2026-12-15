@@ -696,7 +696,9 @@ def _runs(name, args, argv):
     where only the given command line is visible)."""
     if name in SHELLS or name in PWSH:
         t = shell_c(name, args)
-        return [(t, 'local', ' '.join(argv))] if t else []
+        if not t or (name in SHELLS and shell_noexec(args)):
+            return []                                    # bash -n: reads the script, runs nothing
+        return [(bind_script_args(unlit(t), args[args.index(t) + 1:]), 'local', ' '.join(argv))]
     if name == 'eval':
         return [(' '.join(args), 'same', None)]
     if name in C_RUNNERS:
@@ -741,11 +743,48 @@ def _runs(name, args, argv):
     return []
 
 
+def shell_noexec(args):
+    """True when a shell's options turn execution off (-n, -o noexec): it only reads the script."""
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == '--' or a[:1] not in '-+' or len(a) < 2:
+            return False
+        if a in ('-o', '+o', '-O', '+O'):
+            if a == '-o' and j + 1 < len(args) and args[j + 1] == 'noexec':
+                return True
+            j += 2
+            continue
+        if a.startswith('--'):
+            j += 2 if a in ('--rcfile', '--init-file') else 1
+            continue
+        if a[0] == '-' and 'n' in a[1:]:
+            return True
+        j += 1
+    return False
+
+
+def bind_script_args(text, pos):
+    """sh -c TEXT a0 a1 ...: TEXT with $0, $1, ... (and "$@", $* when one argument follows $0)
+    put in where the argument is a plain literal; others stay for the child shell to expand."""
+    known = {}
+    for k, a in enumerate(pos[:10]):
+        if not re.search(r'\$|`', a) and re.fullmatch(r'[\w.,:/@%+=\[\]{}^~-]+', unlit(a)):
+            known[str(k)] = unlit(a)
+    if len(pos) == 2 and '1' in known:
+        known['@'] = known['*'] = known['1']
+    if not known:
+        return text
+    return re.sub(r'\$(?:\{([0-9@*])\}|([0-9@*]))', lambda m: known.get(m.group(1) or m.group(2), m.group(0)), text)
+
+
 def stdin_shell(name, args):
     """True when this command is a shell reading its script from stdin (a heredoc): no -c, and
     either -s or no script-file operand (bash FILE runs the file, not its input)."""
     if not (name in SHELLS or name in PWSH) or shell_c(name, args) is not None:
         return False
+    if name in SHELLS and shell_noexec(args):
+        return False                                     # bash -n <<EOF: read, not run
     if name in PWSH:
         return not any(a.lower() in ('-file', '-f') for a in args)
     j = 0
@@ -1628,6 +1667,9 @@ def grep_has_files(args):
             given = given or nm in ('regexp', 'file')
             j += 2 if not eq and nm in GREP_LONG_ARG | {'regexp', 'file'} else 1
             continue
+        if x.startswith('-') and x[1:].isdigit():
+            j += 1                                       # grep -5: context, not an operand
+            continue
         if x.startswith('-') and len(x) > 1 and not x[1:].isdigit():
             if set(x[1:]) & set('rR'):
                 return True
@@ -1865,6 +1907,31 @@ def pls_kill_args(pls, binding=None):
     return False
 
 
+NO_INPUT = {'echo', 'printf', 'true', 'false', ':', 'sleep', 'date', 'kill', 'pkill'}
+
+
+def reads_stdin(c, idx, name, args):
+    """True when a pipeline stage reads its input: not redirected away, no file operand read
+    instead (grep X FILE, cat FILE), not a command that ignores it (echo, printf, bare kill)."""
+    if c.stdin:
+        return False
+    if reads_input(c, idx):
+        return True                                      # xargs, parallel
+    if name in NO_INPUT:
+        return False
+    if name in GREPS:
+        return not grep_has_files(args)
+    if name in ('awk', 'gawk', 'mawk', 'nawk'):
+        return len([x for x in stage_operands(name, [y for k, y in enumerate(args) if not (k and args[k - 1] in ('-F', '-v'))])
+                    if x != '-']) <= 1
+    if name == 'sed':
+        ops = [x for x in stage_operands(name, args) if x != '-']
+        return len(ops) <= (0 if any(x in ('-e', '-f') or x.startswith(('-e', '-f', '--expression', '--file')) for x in args) else 1)
+    if name in ('cut', 'head', 'tail', 'sort', 'uniq', 'rev', 'cat'):
+        return not [x for x in stage_operands(name, args) if x != '-']
+    return True
+
+
 def reads_input(c, idx):
     """True when a pipeline stage's command takes its arguments from its input: xargs, parallel."""
     return idx is not None and any(cmd_name(w) in ('xargs', 'parallel') for w in c.words[:idx])
@@ -1972,6 +2039,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
     for c in stages:
         i2, n2, _ = resolve(c.words)
         a2 = c.words[i2 + 1:] if n2 else []
+        if not reads_stdin(c, i2, n2, a2):
+            break                                        # grep X FILE, cmd < f, echo: the PIDs stop here
         if n2 and is_killer(n2, a2) and reads_input(c, i2):   # kill alone ignores its input
             how = how or 'pipe-kill'
         elif n2 == 'read':
@@ -2661,6 +2730,14 @@ CASES = [
     ('deny', "ps -eo user=,pid=,args= | grep '^deploy ' | grep worker.py | awk '{print $2}' | xargs kill"),
     ('allow', "ps -eo pid=,args= | grep '^ *[0-9]* python3' | awk '{print $1}' | xargs kill"),
     ('allow', "ps aux | grep '[m]yserver' | awk '{print $2}' | xargs kill"),
+    # review round 23 (PR #3)
+    ('deny', """bash -c 'pkill -f "$1"; echo done' _ worker.py"""),
+    ('allow', """bash -c 'pkill -f "$1"; echo done' _ '[w]orker.py'"""),
+    ('allow', "ps -eo pid=,args= | grep worker.py /dev/null | awk '{print $1}' | xargs -r kill"),
+    ('allow', "ps -eo pid=,args= | grep worker.py < /dev/null | awk '{print $1}' | xargs -r kill"),
+    ('allow', "bash -n -c 'pkill -f worker.py'"),
+    ('allow', "bash -n <<'EOF'\npkill -f worker.py\nEOF"),
+    ('deny', "bash -c 'pkill -f worker.py; echo'"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
