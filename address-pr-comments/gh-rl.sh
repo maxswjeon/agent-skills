@@ -61,7 +61,7 @@ rl_status() {
 
 ghx() {
   local out err rc kind res=core delay=60 quick=1 w now rem reset ef a s end
-  for a in "${FUNCNAME[@]:1}"; do case $a in api|cget|cget_all) ;; *) break ;; esac; done   # the call log's `caller`
+  for a in "${FUNCNAME[@]:1}"; do case $a in cget|cget_all) ;; *) break ;; esac; done   # the call log's `caller`
   local -x GH_LOG_CALLER=${GH_LOG_CALLER:-$a}
   for a in "$@"; do   # the bucket follows the endpoint, never a -f value that mentions one
     [ "$a" = graphql ] && res=graphql
