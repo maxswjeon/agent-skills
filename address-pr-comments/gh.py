@@ -6,8 +6,9 @@ tables in gh-log.sql).
     import gh; gh.run([...])     how the PR-review scripts run every gh they need
 
 The scripts never put a fake gh on PATH: they call run(), which finds the real gh itself
-(shutil.which, skipping this file), so every gh they run — ghx, `gh pr checks`, `gh run
-view`, rate_limit reads, ETag probes — is logged.
+(which_trusted: absolute PATH entries other than the current directory, skipping this
+file), so every gh they run — ghx, `gh pr checks`, `gh run view`, rate_limit reads, ETag
+probes — is logged.
 
 How: the real gh runs with GH_DEBUG=api, which writes each HTTP exchange to stderr as a block
 from "* Request at" to "* Request took". stdout passes through untouched; stderr is given
@@ -18,7 +19,6 @@ PR_REVIEW_GH (testing): the command to run as gh, a path or a JSON argv list.
 """
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,19 +57,22 @@ def _is_self(p):
     except OSError: return False
 
 
-def find_gh():
-    """The real gh: shutil.which, skipping this file (on Windows, which() also looks in the
-    current directory and, with .PY in PATHEXT, could find gh.py), then a PATH walk."""
-    p = shutil.which('gh')
-    if p and not _is_self(p) and not p.lower().endswith(('.py', '.pyw')):
-        return p
+def which_trusted(name):
+    """name from absolute PATH entries only, never the current directory, and never this
+    file or a .py: on Windows, shutil.which() and CreateProcess both look in the
+    current directory first, so a PR checkout could plant gh.exe or git.exe there."""
+    try: cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError: cwd = None
     exts = ['']
     if os.name == 'nt':
         exts = [e for e in os.environ.get('PATHEXT', '.COM;.EXE;.BAT;.CMD').lower().split(';')
                 if e and e not in ('.py', '.pyw')]
     for d in os.environ.get('PATH', '').split(os.pathsep):
+        d = d.strip('"')
+        if not d or not os.path.isabs(d): continue
+        if os.path.normcase(os.path.realpath(d)) == cwd: continue
         for e in exts:
-            c = os.path.join(d, 'gh' + e)
+            c = os.path.join(d, name + e)
             if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_self(c):
                 return c
     return None
@@ -79,7 +82,7 @@ def real_gh():
     o = os.environ.get('PR_REVIEW_GH')
     if o:
         return json.loads(o) if o.lstrip().startswith('[') else [o]
-    p = find_gh()
+    p = which_trusted('gh')
     return [p] if p else None
 
 

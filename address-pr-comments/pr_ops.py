@@ -208,8 +208,15 @@ def cmd_resolve(a=''):
         die(f'only github.com PRs are supported: {j.get("url") if j.get("url") is not None else "null"}')
 
 
+def git_cmd():
+    """git by absolute path (gh.which_trusted): a bare 'git' would run a checkout's git.exe on Windows."""
+    g = gh.which_trusted('git')
+    if not g: die('git: not found on PATH (the current directory is not searched)')
+    return g
+
+
 def git(*args):
-    return subprocess.run(['git', *args], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    return subprocess.run([git_cmd(), *args], capture_output=True, text=True, encoding='utf-8', errors='replace')
 
 
 def cmd_feedback(*args):
@@ -389,7 +396,7 @@ def cmd_reply(*args):
 
 def cmd_push(*args):
     need_pr(*(list(args[:2]) + ['', ''])[:2])
-    p = subprocess.run(['git', 'push'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    p = subprocess.run([git_cmd(), 'push'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     out = chomp(p.stdout.decode('utf-8', errors='replace'))
     if p.returncode != 0: die(f'push failed: {out[-300:]}')
     l = chomp(git('rev-parse', 'HEAD').stdout)

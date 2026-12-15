@@ -644,6 +644,25 @@ def self_test():
     e('polling hint dropped under debug', _gh.strip_debug(b'* Request at 1\n* Request took 2\n' + hint),
       b'gh: Not Found (HTTP 404)\n')
     e('other hints kept', _gh.drop_hint(b'hint: something else\n  indented\n'), b'hint: something else\n  indented\n')
+    # which_trusted: a gh planted in the current directory (a PR checkout) or reached through a
+    # relative PATH entry is never picked; the absolute PATH entry is.
+    with tempfile.TemporaryDirectory() as wd:
+        chk, trusted = os.path.join(wd, 'checkout'), os.path.join(wd, 'bin')
+        exe = '.exe' if os.name == 'nt' else ''
+        for d in (chk, trusted):
+            os.mkdir(d)
+            with open(os.path.join(d, 'gh' + exe), 'w') as f: f.write('#!/bin/sh\n')
+            os.chmod(os.path.join(d, 'gh' + exe), 0o755)
+        old = os.getcwd(), os.environ.get('PATH', '')
+        try:
+            os.chdir(chk)
+            os.environ['PATH'] = os.pathsep.join(['.', chk, trusted])
+            e('which_trusted: the checkout\'s gh is skipped', _gh.which_trusted('gh'),
+              os.path.join(trusted, 'gh' + exe))
+            os.environ['PATH'] = os.pathsep.join(['.', chk])
+            e('which_trusted: only the checkout has gh → none', _gh.which_trusted('gh'), None)
+        finally:
+            os.chdir(old[0]); os.environ['PATH'] = old[1]
     e('primary (REST)', rl_kind('gh: API rate limit exceeded for user ID 1. (HTTP 403)'), 'primary')
     e('primary (GraphQL)', rl_kind('GraphQL: API rate limit already exceeded for user ID 1.'), 'primary')
     e('secondary', rl_kind('You have exceeded a secondary rate limit. (HTTP 403)'), 'secondary')
