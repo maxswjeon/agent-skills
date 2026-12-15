@@ -35,6 +35,7 @@ import shlex
 import sys
 
 OVERRIDE = 'self-match-ok'
+SELF_PID = '424242'                      # stands for $$ when testing grep -v ...$$...
 SHELL = 'the shell running it'
 # Claude Code's Bash tool runs `<shell> -c "source <snapshot> && eval '<command>' && pwd -P >| ..."`
 # with every ' of the command written as '"'"'. This is that command line, as pgrep sees it.
@@ -303,6 +304,7 @@ class Cmd:
     def __init__(self):
         self.words, self.subs, self.docs, self.redirs = [], [], [], []   # subs: (word index or -1, text)
         self.redirected = False
+        self.sub = False                                 # inside ( ... ): a subshell
 
 
 class Pipeline(list):
@@ -339,12 +341,13 @@ def split_env(c):
 
 def parse(text, env=None):
     toks, docs = lex(text, env)
-    out, st = [], {'pl': Pipeline(), 'cmd': None}
+    out, st = [], {'pl': Pipeline(), 'cmd': None, 'depth': 0}
     target, nd = False, 0
 
     def cmd():
         if st['cmd'] is None:
             st['cmd'] = Cmd()
+            st['cmd'].sub = st['depth'] > 0
         return st['cmd']
 
     def close_cmd():
@@ -376,6 +379,10 @@ def parse(text, env=None):
                     nd += 1
                 target = True
             else:
+                if op == '(':
+                    st['depth'] += 1
+                elif op == ')':
+                    st['depth'] = max(0, st['depth'] - 1)
                 close_pl(op)
             continue
         c = cmd()
@@ -765,6 +772,16 @@ def ps_spec(args):
     return selected and not every, full, fields
 
 
+def ps_row_of(fields, text):
+    """The ps row of the shell running text, its PID written as SELF_PID; unknown columns as X_."""
+    out = []
+    for f in fields:
+        if f in ('args', 'cmd', 'command', '%a'):
+            return ' '.join(out + text.split())
+        out.append(SELF_PID if f == 'pid' else proc_name(text) if f in ('comm', 'ucomm', 'ucmd', 'fname', '%c') else 'X_')
+    return ' '.join(out)
+
+
 def ps_fields(fields, text):
     """awk's fields of the ps row of the process running text, None where unknown."""
     if fields is None:
@@ -856,9 +873,12 @@ def grep_filters(name, args):
             return None
         pats = [ops[0]]
     if fromfile or any(VAR.search(p) for p in pats):     # known only at run time
-        if inv:
-            return 'noself' if any('$$' in p for p in pats) else None
-        return 'unknown'
+        if inv and not fromfile:                         # grep -v ...$$...: the shell's own PID
+            own = [p.replace('$$', SELF_PID) for p in pats]
+            if any('$$' in p for p in pats) and not any(VAR.search(p) for p in own):
+                return ('noself', Filter(own, dialect, icase, False, word, line))
+            return None
+        return None if inv else 'unknown'
     return [Filter(pats, dialect, icase, inv, word, line)]
 
 
@@ -1084,9 +1104,10 @@ def short(s, n=100):
 
 
 class Hit:
-    def __init__(self, desc, label, snip, how, cands, pipe=False):
+    def __init__(self, desc, label, snip, how, cands, pipe=False, ctx=None):
         self.desc, self.label, self.snip, self.how, self.cands = desc, label, snip, how, cands
         self.pipe = pipe                                 # the PIDs reach the kill through a pipe
+        self.ctx = ctx                                   # the shell whose variables hold them
 
 
 def is_peer(label):
@@ -1098,8 +1119,8 @@ class Killer:
     """A kill command, and the guards an && chain or if puts before it:
     ('self', var, shell command line) for [ "$var" != "$$" ], which spares only the shell whose
     $$ it is; ('check', var, [Filter]) for `ps -p $var -o args= | grep -q X`."""
-    def __init__(self, text, guards):
-        self.text, self.guards = text, guards
+    def __init__(self, text, guards, ctx=None):
+        self.text, self.guards, self.ctx = text, guards, ctx
 
 
 class Scan:
@@ -1116,7 +1137,7 @@ class Scan:
             return 'warn'
         var = h.how[4:]
         ref = re.compile(r'\$\{?%s\b' % re.escape(var))
-        kills = [k for k in self.killers if ref.search(k.text)]
+        kills = [k for k in self.killers if ref.search(k.text) and k.ctx is h.ctx]   # the same shell's $var
         if not kills:
             return 'warn'
         for k in kills:
@@ -1310,7 +1331,7 @@ def xargs_kills(words):
     return False
 
 
-def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
+def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, ctx=None):
     cands = [(SHELL, t) for t in targets]
     peers = [('`%s` in the same pipeline' % short(' '.join(c.words), 40), ' '.join(c.words))
              for j, c in enumerate(pl) if j != k and c.words]
@@ -1324,6 +1345,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
         cands.append(('`ps` itself', ' '.join(pl[k].words)))
         first, desc = None, ' | '.join(' '.join(c.words) for c in pl[k:])
         view = lambda t: Row(ps_fields(fields, t), t)
+        selfrow = (lambda t: ps_row_of(fields, t)) if fields is not None else None
+        pid_first = bool(fields) and fields[0] == 'pid'
     else:
         spec = pgrep_spec(args)
         if not spec or spec['restricted'] or spec['pattern'] is None or VAR.search(spec['pattern']):
@@ -1336,11 +1359,14 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
             sib = [(lab, proc_name(t)) for lab, t in sib]
         cands = [(lab, t) for lab, t in ([] if spec['noanc'] else anc) + sib if first.keeps(t)]
         desc, count = '%s %s' % (name, ' '.join(args)), spec['count']
+        selfrow, pid_first = (lambda t: SELF_PID), True  # plain pgrep prints PIDs
         if spec['list_full']:                            # pgrep -a prints PID and command line
             view = (lambda t: Row([None] + t.split(), t)) if spec['full'] else None
+            selfrow = (lambda t: SELF_PID + ' ' + t) if spec['full'] else None
         elif spec['list_name']:                          # pgrep -l prints PID and name
             nm = proc_name if spec['full'] else (lambda t: t)
             view = lambda t: Row([None, nm(t)], nm(t))
+            selfrow = lambda t: SELF_PID + ' ' + nm(t)
         # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
     filtered, how, pipe, blind = False, None, False, False
     stages = [] if name == 'pkill' and is_killer(name, args) else pl[k + 1:]   # pkill signals by itself
@@ -1361,8 +1387,9 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
         fs = filters(n2, a2) if n2 else None
         if fs == 'unknown' and view is not None:
             return
-        if fs == 'noself':                               # grep -v $$: drops this shell's PID only
-            cands = [c2 for c2 in cands if c2[1] != self_text]
+        if isinstance(fs, tuple):                        # grep -v ...$$...: drops this shell if its row matches
+            if selfrow is not None and self_text is not None and fs[1].keeps(selfrow(self_text)):
+                cands = [c2 for c2 in cands if c2[1] != self_text]
         elif isinstance(fs, list) and view is not None:
             filtered = True
             if first is None:
@@ -1370,8 +1397,11 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
             cands = [(lab, t) for lab, t in cands if all(f.keeps(view(t)) for f in fs)]
         if view is None and (isinstance(fs, list) or fs == 'unknown'):
             blind = True                                 # a filter on output we cannot see (plain pgrep PIDs)
-        if view is not None and not (n2 and keeps_lines(n2, a2)):
-            view = None                                  # later stages see rewritten lines: they clear nothing
+        if not (n2 and keeps_lines(n2, a2)):            # this stage rewrites the lines
+            view = None                                  # later text filters clear nothing
+            prog = awk_prog(a2) if n2 in ('awk', 'gawk', 'mawk', 'nawk') else None
+            selfrow = (lambda t: SELF_PID) if (pid_first and prog
+                                               and re.fullmatch(r'\s*\{\s*print\s+\$1\s*;?\s*\}\s*', prog)) else None
     if (name == 'ps' and not filtered) or not cands:
         return
     cond = None                                          # (Cond, the status this lookup forces)
@@ -1393,7 +1423,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
     else:
         return
     label, text = next((c for c in cands if not is_peer(c[0])), cands[0])
-    hit = Hit(short(desc), label, snippet(first, text), how, cands, pipe)
+    hit = Hit(short(desc), label, snippet(first, text), how, cands, pipe, ctx)
     scan.hits.append(hit)
     if cond:
         cond[0].hits.append(hit)
@@ -1409,7 +1439,7 @@ def execs(cmd):
     return not any(cmd_name(w) in ('command', 'builtin') for w in cmd.words[:idx])
 
 
-def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None):
+def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None, ctx=None, subshell=False):
     """Record in scan every self-matching lookup in text. targets: the command lines of the
     processes on this machine that run text; own: the command line of a shell started just to
     run text, which it leaves by exec when text is one external command."""
@@ -1420,11 +1450,12 @@ def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None):
         parsed = [(dict(env or {}, **e), parse(text, dict(env or {}, **e))) for e in literal_envs(pipelines)]
     except (ValueError, IndexError):
         return                                           # cannot follow it: allow
+    ctx = ctx if ctx is not None else object()          # this shell: its variables, its $$
     for env, pipelines in parsed or [(env, pipelines)]:  # one pass per reading of $NAME; worst wins
-        analyze_parsed(pipelines, targets, scan, depth, sink, own, env)
+        analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx, subshell)
 
 
-def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
+def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, subshell=False):
     single = (own is not None and len(pipelines) == 1 and len(pipelines[0]) == 1
               and not pipelines[0][0].redirected and pipelines[0].sep in (None, '\n')
               and proc_name(own) in EXEC_SHELLS and execs(pipelines[0][0]))
@@ -1467,7 +1498,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
             for wi, sub in cmd.subs:                     # the nearest consumer decides, a kill anywhere wins
                 imm = subst_sink(cmd, wi, idx, name, lead, loopc)
                 sub_sink = 'killcmd' if 'killcmd' in (imm, sink) else imm if imm != 'subst' else sink or imm
-                analyze(sub, full, scan, depth + 1, sub_sink, None, env)
+                analyze(sub, full, scan, depth + 1, sub_sink, None, env, ctx, True)
             if name is None:
                 continue
             args, argv = cmd.words[idx + 1:], cmd.words[idx:]
@@ -1477,15 +1508,18 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
                     if name != 'break' or n >= c.depth:
                         c.exits = True
             parents = [' '.join(cmd.words[j:]) for j in range(idx) if cmd_name(cmd.words[j]) in PARENT_WRAPPERS]
-            if any(cmd_name(cmd.words[j]) == 'exec' for j in range(idx)):
+            if (any(cmd_name(cmd.words[j]) == 'exec' for j in range(idx)) and len(pl) == 1
+                    and pl.sep != '&' and not cmd.sub and not subshell):
                 near = [t for t in here if t != self_text] + parents     # exec replaces this shell
             else:
                 near = here + parents
             if is_killer(name, args):
-                scan.killers.append(Killer(' '.join(argv), guards))
+                scan.killers.append(Killer(' '.join(argv), guards, ctx))
             for inner, mode, line in runs(name, args, argv):
                 if mode == 'remote':
                     analyze(inner, [], scan, depth + 1, sink, line, env)
+                elif mode == 'same':                     # eval: this shell, its variables
+                    analyze(inner, near, scan, depth + 1, sink, None, env, ctx, subshell)
                 else:
                     analyze(inner, near, scan, depth + 1, sink, line, env)
             for doc in cmd.docs:
@@ -1498,7 +1532,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
                     if remote is None or (rn and stdin_shell(rn, rw[ri + 1:])):
                         analyze(doc, ['bash -c ' + remote] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
-                lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc)
+                lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc, ctx)
         if loopc is not None:
             loopc.vals.append(loopc.cur)
             if last:                                     # judged at its done, once the body is read
@@ -1780,6 +1814,17 @@ CASES = [
     ('deny', "pgrep -f worker.py | xargs -I{} sh -c 'kill {}'"),
     ('deny', """pgrep -f worker.py | xargs sh -c 'kill "$@"' _"""),
     ('warn', "pgrep -f worker.py | xargs -I{} sh -c 'echo {}'"),
+    # review round 7 (PR #3)
+    ('deny', 'pgrep -f worker.py | grep -v "pid=$$" | xargs kill'),
+    ('allow', 'pgrep -f worker.py | grep -vx "$$" | xargs kill'),
+    ('allow', """pgrep -af worker.py | grep -v "^$$ " | awk '{print $1}' | xargs kill"""),
+    ('allow', "pgrep -af worker.py | awk '{print $1}' | grep -vw $$ | xargs kill"),
+    ('deny', "pgrep -af worker.py | cut -d' ' -f1 | grep -vw $$ | xargs kill"),
+    ('warn', """for p in $(pgrep -f worker.py); do echo "$p"; done; ssh host 'for p in 1234; do kill "$p"; done'"""),
+    ('deny', "exec pkill -f worker.py | cat"),
+    ('deny', "exec pkill -f worker.py &"),
+    ('deny', "(exec pkill -f worker.py)"),
+    ('allow', "exec pkill -f worker.py"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
