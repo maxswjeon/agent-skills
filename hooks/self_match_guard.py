@@ -732,8 +732,28 @@ def _runs(name, args, argv):
 
 
 def stdin_shell(name, args):
-    """True when this command is a shell reading its script from stdin (a heredoc)."""
-    return (name in SHELLS or name in PWSH) and shell_c(name, args) is None
+    """True when this command is a shell reading its script from stdin (a heredoc): no -c, and
+    either -s or no script-file operand (bash FILE runs the file, not its input)."""
+    if not (name in SHELLS or name in PWSH) or shell_c(name, args) is not None:
+        return False
+    if name in PWSH:
+        return not any(a.lower() in ('-file', '-f') for a in args)
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == '--':
+            j += 1
+            break
+        if a[:1] in '-+' and len(a) > 1:
+            if a.startswith('--'):
+                j += 2 if a in ('--rcfile', '--init-file') else 1
+                continue
+            if 's' in a[1:]:
+                return True
+            j += 2 if a in ('-o', '+o', '-O', '+O') else 1
+            continue
+        break
+    return j >= len(args)
 
 
 # ---------------------------------------------------------------- pattern matching
@@ -1511,15 +1531,21 @@ def constant_status(pl):
     return None if v is None or pl[0].subs else v != ('!' in lead)
 
 
+def shadowed(cmd, idx, funcs):
+    """True when cmd calls a shell function (pkill() { ...; }; pkill ...), not the command of that
+    name; `command` and `builtin` skip functions."""
+    return (bool(funcs) and idx is not None and cmd.words[idx] in funcs
+            and not any(cmd_name(w) in ('command', 'builtin') for w in cmd.words[:idx]))
+
+
 def subst_sink(cmd, wi, idx, name, lead, loopc=None, funcs=None):
     """Where the output of a substitution in word wi of cmd goes. In a loop condition (loopc) it
     is ('cond', loopc, status) when cmd's status follows from a self-match."""
     w = cmd.words
+    if idx is not None and wi > idx >= 0 and shadowed(cmd, idx, funcs):   # f() { kill "$@"; }; f $(pgrep ...)
+        return 'killcmd' if pls_kill_args(funcs[w[idx]], arg_binding(cmd, idx + 1, wi, 1)) else 'subst'
     if name and wi > idx and wi >= 0 and is_killer(name, w[idx + 1:]):
         return 'killcmd'                                 # a kill is a kill, in a loop condition too
-    if (funcs and idx is not None and wi > idx >= 0 and w[idx] in funcs
-            and pls_kill_args(funcs[w[idx]], arg_binding(cmd, idx + 1, wi, 1))):
-        return 'killcmd'                                 # f() { kill "$@"; }; f $(pgrep ...)
     if name in SHELLS and wi > idx >= 0:                 # sh -c 'kill "$@"' _ $(pgrep ...)
         a = w[idx + 1:]
         text = shell_c(name, a)
@@ -1608,7 +1634,8 @@ def depends_on_input(c):
         return False
     a = c.words[i + 1:]
     if n in GREPS:
-        return not grep_has_files(a)
+        return not (grep_has_files(a) or grep_counts(a)    # -c prints 0 for no input, -L names stdin
+                    or any(x == '--files-without-match' or (x[:1] == '-' and x[1:2] != '-' and 'L' in x) for x in a))
     if n in ('awk', 'gawk', 'mawk', 'nawk'):
         prog = awk_prog(a)
         files = [x for x in stage_operands(n, [y for k, y in enumerate(a) if not (k and a[k - 1] in ('-F', '-v'))])]
@@ -1626,7 +1653,7 @@ def prints_per_line(c, name, args):
     quoted (unquoted, echo joins them with spaces on one line)."""
     if name == 'printf':
         fmt = next((x for x in args if not x.startswith('-')), '')
-        return '\\n' in fmt or '\n' in fmt
+        return fmt in ('%s\\n', '%d\\n', '%i\\n', '%s\n', '%d\n', '%i\n')   # a prefix would change each row
     if name == 'echo':
         qs = c.quoted + [False] * (len(c.words) - len(c.quoted))
         return all(q for wd, q in zip(c.words, qs) if re.search(r'\$\{?[A-Za-z_]', wd))
@@ -1792,18 +1819,19 @@ def xargs_kills(words):
     args = words[idx + 1:]
     if is_killer(name, args):
         return True
-    text = unlit(shell_c(name, args)) if name in SHELLS else None
-    if not text:
+    raw = shell_c(name, args) if name in SHELLS else None
+    if not raw:
         return False
-    refs = [rs] if rs else ['$@', '${@}', '$1', '${1}', '$*', '${*}']
     try:
-        pls = parse(text)
+        pls = parse(unlit(raw))
     except (ValueError, IndexError):
         return False
+    if not rs:                                           # input appended after the script's own words:
+        return pls_kill_args(pls, ('ge', len(args) - args.index(raw) - 1))   # $0 when there are none
     for p2 in pls:
         for c2 in p2:
             i2, n2, _ = resolve(c2.words)
-            if n2 and is_killer(n2, c2.words[i2 + 1:]) and any(r in ' '.join(c2.words) for r in refs):
+            if n2 and is_killer(n2, c2.words[i2 + 1:]) and rs in ' '.join(c2.words):
                 return True
     return False
 
@@ -2033,6 +2061,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                 for e in [dict(env or {}, **x) for x in literal_envs(body)] or [env]:
                     analyze_parsed(subst_env(body, e) if e else body, full, scan, depth + 1, sink, None, e, ctx,
                                    subshell, funcs)
+            if shadowed(cmd, idx, funcs):
+                continue                                 # the function ran, not the command of its name
             if name in ('break', 'exit', 'return') and len(pl) == 1 and pl.sep != '&':   # not in a pipeline or &
                 n = int(args[0]) if name == 'break' and args[:1] and args[0].isdigit() else 1
                 for c in bodies:                         # (exit) leaves only its subshell
@@ -2068,8 +2098,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
         for k, c in enumerate(pl):
             i2, n2, _ = resolve(c.words)
             a2 = c.words[i2 + 1:] if n2 else []
-            kills_input = bool(n2 and is_killer(n2, a2)) or bool(c.words and cmd_name(c.words[0]) == 'xargs'
-                                                                 and xargs_kills(c.words))
+            kills_input = (bool(n2 and is_killer(n2, a2)) and not shadowed(c, i2, funcs)) or bool(
+                c.words and cmd_name(c.words[0]) == 'xargs' and xargs_kills(c.words))
             mine = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.redirs)))   # xargs kill <<< "$pids"
             if kills_input and (refs or (mine and cmd_name(c.words[0]) == 'xargs')):
                 scan.feeds += [(ctx, v, self_text if drop_self else None) for v in refs | mine]
@@ -2470,6 +2500,17 @@ CASES = [
     ('deny', "ps -eo pid,args | awk -v shell=/bin/bash '$2 == shell && /worker.py/ {print $1}' | xargs kill"),
     ('deny', "ps -eo pid,args | awk '$2 == $2 && /worker.py/ {print $1}' | xargs kill"),
     ('allow', """ps -eo pid,args | awk '$2 == "python3" && /worker.py/ {print $1}' | xargs kill"""),
+    # review round 18 (PR #3)
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | grep -c . | grep -q 0 && kill "$p"; done"""),
+    ('deny', """pgrep -f worker.py | xargs -r -n1 sh -c 'kill "$0"'"""),
+    ('warn', """pgrep -f worker.py | xargs -r -n1 sh -c 'kill "$0"' _"""),
+    ('deny', """pgrep -f worker.py | xargs -r sh -c 'kill "$@"' _"""),
+    ('deny', """pids=$(pgrep -f worker.py); printf 'pid:%s\\n' $pids | grep -vx "$$" | cut -d: -f2 | xargs kill"""),
+    ('allow', "bash /dev/null <<'EOF'\npkill -f worker.py\nEOF"),
+    ('deny', "bash -s <<'EOF'\npkill -f worker.py\nEOF"),
+    ('allow', """pkill() { printf '%s\\n' "$@"; }; pkill -f worker.py"""),
+    ('deny', """pkill() { printf '%s\\n' "$@"; }; command pkill -f worker.py"""),
+    ('warn', 'kill() { echo "would kill $*"; }; kill $(pgrep -f worker.py)'),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
