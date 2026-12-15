@@ -9,10 +9,12 @@ Run address-pr-comments rounds on one PR until the oracle says it converged, the
 convergence report. One background watcher wakes you; every 5 review rounds a separate
 judge agent rules on whether to go on.
 
-With `D="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"`: `$OPS` means
-`bash "$D/address-pr-comments/pr-ops.sh"` (`--help` lists every command) and `$WATCH` means
-`bash "$D/address-pr-comments/pr-state.sh"` (the oracle; `--wait` makes it the watcher).
-Any gh command you run yourself goes through `"$D/address-pr-comments/bin/gh"`, so the
+`<base>` is the directory Claude Code printed as "Base directory for this skill" when it
+loaded this skill, and `<A>` is `<base>/../address-pr-comments`; write both out as absolute
+paths. `$PY` is `python3` if that runs, else `python` (Windows). `$OPS` means
+`$PY "<A>/pr_ops.py"` (`--help` lists every command) and `$WATCH` means
+`$PY "<A>/pr_state.py"` (the oracle; `--wait` makes it the watcher).
+Any gh command you run yourself goes through `$PY "<A>/gh.py"`, so the
 call log stays complete (address-pr-comments, Call log).
 Shell variables don't survive between Bash calls: write them out (or set them) in each call.
 
@@ -25,7 +27,7 @@ nothing open) are trustworthy, and `sync` applies them. No queries of your own.
 `loop-pr-comments [<pr|url>] [--leave-open "<phrase>, …"] [--interval <s>]`
 
 - `--leave-open`: split on commas, trim, drop empty pieces. Pass each as
-  `--ignore "<phrase>"` to every `sync`, `feedback`, `post-summary`, `pr-report.sh` and
+  `--ignore "<phrase>"` to every `sync`, `feedback`, `post-summary`, `pr_report.py` and
   watcher call, and restate them in each round's constraints. Echo `ignored_open` back on
   the first iteration: a too-broad phrase silently mutes real findings.
 - `--interval`: the watcher's base poll seconds (default 5).
@@ -79,8 +81,8 @@ report it.
 
 Spawn a separate read-only `general-purpose` agent (not a critic) and wait for it. Never
 judge in the loop's own context. Prompt: the repo and PR, `train_start` and `train_rounds`
-from the sync JSON, and "Read `<D>/loop-pr-comments/judge-rubric.md` and follow it" with
-`<D>` written out as an absolute path. Line 1 of its answer is the verdict. If line 2 says
+from the sync JSON, and "Read `<base>/judge-rubric.md` and follow it" with
+`<base>` written out as an absolute path. Line 1 of its answer is the verdict. If line 2 says
 `checkpoint mismatch`, post nothing: sync again and re-spawn the judge; a second mismatch
 in a row goes to the user instead.
 
@@ -110,7 +112,7 @@ of a finding), run `$OPS reset <repo> <n> "<what they asked for>"` before buildi
 2. Land any fix in progress: checks pass → signed commit → `$OPS push`. A fix that can't
    pass is stashed and named in the report. Then run `$OPS settle <repo> <n>` in the
    background (CI plus a review of HEAD, ≤ ~80 min) and wait for its result.
-3. `bash "$D/loop-pr-comments/pr-report.sh" <repo> <n> --unresolved [--ignore …]` gives one
+3. `$PY "<base>/pr_report.py" <repo> <n> --unresolved [--ignore …]` gives one
    JSON line per unresolved thread. Write `## Known limitations (review waived)`, the
    verdict in one sentence (plus `review of <sha> pending` if `settled` was false), then
    each thread as a link, its severity, and one line on why it's accepted.
@@ -156,7 +158,7 @@ evidence ("no progress: two rounds at 3 actionable on abc1234").
 
 ## Convergence report
 
-`bash "$D/loop-pr-comments/pr-report.sh" <repo> <n> [--ignore …]` prints the
+`$PY "<base>/pr_report.py" <repo> <n> [--ignore …]` prints the
 `## Review loop summary` with Journey, Fixed and Left over filled from the PR record, plus
 a SOURCE MATERIAL block. Fill its two `<FILL>` slots, delete the block, post it
 (Stopping 1), and repeat it to the user.

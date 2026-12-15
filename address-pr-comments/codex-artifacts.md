@@ -1,7 +1,7 @@
 # Codex GitHub review artifacts
 
 What `chatgpt-codex-connector[bot]` leaves on a PR, as observed. This is the reference
-`pr-state.sh` is built against; when Codex changes shape, update this file and the oracle
+`pr_state.py` is built against; when Codex changes shape, update this file and the oracle
 together. Last verified 2026-10-20 (outta-ai/website#237, #240; a throwaway probe PR).
 
 ## The summary comment (since ~2026-10-15)

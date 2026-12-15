@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""gh-log.py — files one gh invocation into the SQLite call log (schema: gh-log.sql).
+"""gh_log.py — files one gh invocation into the SQLite call log (schema: gh-log.sql).
 
-Run by bin/gh, never by hand:  gh-log.py <debug-file> <exit-code> <t0> <t1> <gh argv…>
-<debug-file> is gh's stderr under GH_DEBUG=api: one "* Request at … * Request took" block per
-HTTP exchange. `gh-log.py --self-test` asserts the parsing, redaction and cost rules.
+Called by gh.py (the gh wrapper) for every gh it runs, never by hand: log_call() takes gh's
+stderr under GH_DEBUG=api — one "* Request at … * Request took" block per HTTP exchange —
+and the invocation's context. `python gh_log.py --self-test` asserts the parsing, redaction
+and cost rules.
 
-DB: $PR_REVIEW_LOG_DB, default ${XDG_STATE_HOME:-~/.local/state}/pr-review/gh-calls.sqlite.
-Never raises: a failure is appended to <db>.errors and gh's result stands.
+DB: $PR_REVIEW_LOG_DB, default ${XDG_STATE_HOME:-~/.local/state}/pr-review/gh-calls.sqlite
+(~ is the user profile on Windows). Never raises: a failure is appended to <db>.errors and
+gh's result stands.
 """
 import email.utils
 import hashlib
@@ -20,9 +22,9 @@ import urllib.parse
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-DB = os.environ.get('PR_REVIEW_LOG_DB') or os.path.join(
-    os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'), 'pr-review', 'gh-calls.sqlite')
-SCRIPTS = {'pr-ops.sh', 'pr-state.sh', 'pr-report.sh', 'judge-features.py'}
+def db_path():   # read per call: a process may point it elsewhere (tests)
+    return os.environ.get('PR_REVIEW_LOG_DB') or os.path.join(
+        os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'), 'pr-review', 'gh-calls.sqlite')
 API = 'api.github.com'
 READ = {'GET', 'HEAD', 'OPTIONS'}
 
@@ -212,29 +214,21 @@ def redact(argv):
         out.append((flag + ('=' if m[1] else '') + red) if m else red)
     return out
 
-def ancestry():
-    """(script, command, script args): the innermost PR-review script above this gh, and the
-    outermost one (the command the agent ran) as "name subcommand --flags" — flag values and
-    free text (judge reasons, issue titles) left out."""
-    chain, pid = [], os.getppid()
-    for _ in range(12):
-        try:
-            with open(f'/proc/{pid}/cmdline', 'rb') as f:
-                args = [a.decode(errors='replace') for a in f.read().split(b'\0') if a]
-            with open(f'/proc/{pid}/stat') as f:
-                ppid = int(f.read().rsplit(')', 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            break
-        for k, a in enumerate(args[:3]):
-            if os.path.basename(a) in SCRIPTS:
-                chain.append((os.path.basename(a), args[k + 1:])); break
-        if ppid <= 1: break
-        pid = ppid
-    if not chain: return None, None, []
-    name, args = chain[-1]
+OUTER = 'PR_REVIEW_LOG_OUTER'   # env: JSON [script, args…] of the outermost PR-review script
+
+def ancestry(script):
+    """(script, command, script args): `script` is the PR-review script running this gh (None:
+    the agent ran gh.py itself). The outermost one — the command the agent ran, recorded in
+    $PR_REVIEW_LOG_OUTER by the first script and inherited by the scripts it runs — comes back
+    as "name subcommand --flags", flag values and free text (judge reasons, issue titles) left out."""
+    try:
+        outer = json.loads(os.environ.get(OUTER) or 'null')
+        name, args = str(outer[0]), [str(a) for a in outer[1:]]
+    except (ValueError, TypeError, IndexError, KeyError):
+        return script or None, None, []
     cmd = [name] + [a for j, a in enumerate(args)
                     if (j == 0 and re.fullmatch(r'[a-z][a-z-]*', a)) or re.fullmatch(r'--[a-z][a-z-]*', a)]
-    return chain[0][0], ' '.join(cmd), args
+    return script or None, ' '.join(cmd), args
 
 def repo_pr(script_args, argv, reqs):
     for args in (script_args, argv):
@@ -276,7 +270,7 @@ def connect(db):
     os.makedirs(os.path.dirname(db), exist_ok=True)
     con = sqlite3.connect(db, timeout=3)   # a locked DB drops this row; it never stalls the review loop
     if con.execute('PRAGMA user_version').fetchone()[0] < 1:
-        with open(os.path.join(HERE, 'gh-log.sql')) as f: con.executescript(f.read())
+        with open(os.path.join(HERE, 'gh-log.sql'), encoding='utf-8') as f: con.executescript(f.read())
     con.execute('PRAGMA foreign_keys = ON')
     return con
 
@@ -285,7 +279,7 @@ def query_id(con, api, body):
     con.execute('INSERT OR IGNORE INTO queries(sha256, api, body) VALUES (?,?,?)', (h, api, body))
     return con.execute('SELECT id FROM queries WHERE sha256 = ?', (h,)).fetchone()[0]
 
-def record(con, reqs, rc, t0, t1, argv, script, command, script_args):
+def record(con, reqs, rc, t0, t1, argv, script, command, script_args, caller=None):
     repo, pr = repo_pr(script_args, argv, reqs)
     started = datetime.fromtimestamp(t0, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     with con:
@@ -293,7 +287,7 @@ def record(con, reqs, rc, t0, t1, argv, script, command, script_args):
             'INSERT INTO invocations(started_at, duration_ms, session, script, command, caller, repo, pr, argv, exit_code)'
             ' VALUES (?,?,?,?,?,?,?,?,?,?)',
             (started, round((t1 - t0) * 1000, 3), os.environ.get('CLAUDE_CODE_SESSION_ID'), script, command,
-             os.environ.get('GH_LOG_CALLER') or None, repo, pr, json.dumps(redact(argv), ensure_ascii=False), rc)
+             caller or None, repo, pr, json.dumps(redact(argv), ensure_ascii=False), rc)
         ).lastrowid
         for seq, r in enumerate(reqs, 1):
             u = urllib.parse.urlsplit(r['url'] or '')
@@ -332,14 +326,21 @@ def record(con, reqs, rc, t0, t1, argv, script, command, script_args):
                             [(rid, k, v) for k, v in params])
     return inv
 
-def main(a):
-    sec = lambda x: float(x.replace(',', '.'))   # EPOCHREALTIME uses the locale's decimal mark
-    dbg, rc, t0, t1, argv = a[0], int(a[1]), sec(a[2]), sec(a[3]), a[4:]
-    with open(dbg, encoding='utf-8', errors='replace') as f: reqs = parse(f)
-    script, command, script_args = ancestry()
-    con = connect(DB)
-    try: record(con, reqs, rc, t0, t1, argv, script, command, script_args)
-    finally: con.close()
+def log_call(debug, rc, t0, t1, argv, script=None, caller=None):
+    """File one gh run: `debug` is its stderr under GH_DEBUG=api (bytes or str), t0/t1 epoch
+    seconds around it. Never raises: logging must never fail the gh call it records."""
+    db = db_path()
+    try:
+        if isinstance(debug, bytes): debug = debug.decode('utf-8', errors='replace')
+        reqs = parse(debug.replace('\r\n', '\n').split('\n'))
+        con = connect(db)
+        try: record(con, reqs, rc, t0, t1, argv, *ancestry(script), caller=caller)
+        finally: con.close()
+    except Exception:   # noqa: BLE001
+        try:
+            with open(db + '.errors', 'a', encoding='utf-8') as f:
+                f.write(f'{datetime.now(timezone.utc).isoformat()} {redact(list(argv))[:4]}\n{traceback.format_exc()}\n')
+        except Exception: pass   # noqa: BLE001
 
 # ------------------------------------------------------------------ self-test
 def self_test():
@@ -399,13 +400,20 @@ def self_test():
     e('repo/pr from a PR URL', repo_pr(['resolve', 'https://github.com/o/r/pull/7'], [], []), ('o/r', 7))
     e('repo/pr from gh --repo', repo_pr([], ['pr', 'checks', '12', '--repo', 'o/r'], []), ('o/r', 12))
     e('repo from a REST path', repo_pr([], [], [{'url': 'https://api.github.com/repos/o/r/commits?x=1'}]), ('o/r', None))
+    saved = os.environ.pop(OUTER, None)
+    try:
+        os.environ[OUTER] = json.dumps(['pr_ops.py', 'judge', 'o/r', '3', '10', 'CONTINUE', 'secret reason', '--loop'])
+        e('context: inner script, outer command without free text',
+          ancestry('pr_state.py')[:2], ('pr_state.py', 'pr_ops.py judge --loop'))
+        del os.environ[OUTER]
+        e('context: gh run by the agent', ancestry(None), (None, None, []))
+    finally:
+        os.environ.pop(OUTER, None)
+        if saved is not None: os.environ[OUTER] = saved
     return 0 if ok else 1
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--self-test']: sys.exit(self_test())
-    try: main(sys.argv[1:])
-    except Exception:   # noqa: BLE001 — logging must never fail the gh call it records
-        try:
-            with open(DB + '.errors', 'a') as f:
-                f.write(f'{datetime.now(timezone.utc).isoformat()} {sys.argv[1:5]}\n{traceback.format_exc()}\n')
-        except OSError: pass
+    if sys.argv[1:] == ['--self-test']:
+        for s in (sys.stdout, sys.stderr): s.reconfigure(encoding='utf-8', newline='\n')
+        sys.exit(self_test())
+    print(__doc__.strip(), file=sys.stderr); sys.exit(2)

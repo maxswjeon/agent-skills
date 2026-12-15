@@ -6,15 +6,16 @@ description: Use when the user asks to address, fix, respond to, or reply to Git
 # Address PR review comments
 
 One round: fix what's actionable on a PR, reply on every item with the fix commit, resolve
-what was fixed. `pr-ops.sh` does every mechanical step and reads state through the oracle
-`pr-state.sh`; you triage, fix and write the replies. Never hand-roll gh/GraphQL queries
+what was fixed. `pr_ops.py` does every mechanical step and reads state through the oracle
+`pr_state.py`; you triage, fix and write the replies. Never hand-roll gh/GraphQL queries
 for this — every hand-rolled copy has drifted from the oracle.
 
-`$OPS` below means `bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/address-pr-comments/pr-ops.sh"`.
-`$GH` means `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/address-pr-comments/bin/gh"`: gh
-itself, with the call logged (see Call log). Use it for any gh command you run yourself.
-Shell variables don't survive between Bash calls: write it out (or set it) in each call.
-`$OPS --help` lists every command.
+`<base>` below is the directory Claude Code printed as "Base directory for this skill" when
+it loaded this skill; write it out as that absolute path. `$PY` is `python3` if that runs,
+else `python` (Windows). `$OPS` means `$PY "<base>/pr_ops.py"`, and `$GH` means
+`$PY "<base>/gh.py"`: gh itself, with the call logged (see Call log). Use it for any gh
+command you run yourself. Shell variables don't survive between Bash calls: write it out
+(or set it) in each call. `$OPS --help` lists every command.
 
 ## The round
 
@@ -99,7 +100,8 @@ Resolve/unresolve clicks are invisible to REST and show at the 5-minute full sna
 ## Call log
 
 Every GitHub request these scripts (and `$GH`) make lands in SQLite at
-`${XDG_STATE_HOME:-~/.local/state}/pr-review/gh-calls.sqlite` (`PR_REVIEW_LOG_DB` overrides,
+`${XDG_STATE_HOME:-~/.local/state}/pr-review/gh-calls.sqlite`, `~` being the user profile on
+Windows (`PR_REVIEW_LOG_DB` overrides,
 `PR_REVIEW_LOG=0` disables): rate limit remaining, expected and actual cost, whether it was
 a free 304, the calling script and function, and the query text with its variables as rows.
 Mutations keep only method, path and operation name. Query the `calls` view; the columns
