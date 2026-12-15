@@ -1332,13 +1332,14 @@ def keeps_lines(name, args):
     filter still sees the lookup's rows; False when it rewrites them (awk '{print $1}', cut, tr)."""
     if name in GREPS:
         for a in args:
-            if a in ('--only-matching', '--count', '--files-with-matches', '--files-without-match', '--null-data'):
-                return False
+            if a in ('--only-matching', '--count', '--files-with-matches', '--files-without-match', '--null-data',
+                     '--line-number', '--byte-offset', '--with-filename', '--initial-tab'):
+                return False                             # prefixes (-n, -b, -H, -T) rewrite the line
             if a.startswith(('--color=', '--colour=')) and a.split('=', 1)[1] == 'always':
                 return False                             # escape codes inside the matched text
             if a.startswith('-') and not a.startswith('--'):
                 for ch in a[1:]:
-                    if ch in 'ocLlz':
+                    if ch in 'ocLlznbHT':
                         return False
                     if ch in 'efmABCdD':
                         break
@@ -1847,21 +1848,33 @@ def pls_kill_args(pls, binding=None):
 def xargs_kills(words):
     """True when an xargs stage passes its input to a kill: xargs kill, or a sh -c script whose
     kill names the replacement string (-I R, -i, --replace) or "$@", "$1", "$*"."""
-    rs = None
-    for j, a in enumerate(words[1:], 1):
-        if a == '-I' and j + 1 < len(words):
-            rs = words[j + 1]
-        elif a.startswith('-I') and len(a) > 2:
-            rs = a[2:]
-        elif a in ('-i', '--replace'):
-            rs = '{}'
-        elif a.startswith('-i') and len(a) > 2:
-            rs = a[2:]
-        elif a.startswith('--replace='):
-            rs = a.split('=', 1)[1]
-        elif a.startswith('-'):
-            continue
-        break
+    rs, j = None, 1                                      # the replacement string, past every option operand
+    while j < len(words):
+        a = words[j]
+        if a == '--' or a == '-' or not a.startswith('-'):
+            break
+        if a.startswith('--'):
+            nm, eq, val = a[2:].partition('=')
+            if nm == 'replace':
+                rs = val if eq else '{}'
+            elif not eq and nm in WRAPPER_LONG_ARG['xargs']:
+                j += 1
+        else:
+            for q, ch in enumerate(a[1:]):
+                rest = a[q + 2:]
+                if ch == 'I':
+                    if not rest:
+                        j += 1
+                    rs = rest or (words[j] if j < len(words) else None)
+                    break
+                if ch == 'i':
+                    rs = rest or '{}'
+                    break
+                if ch in 'dEnLPsa':
+                    if not rest:
+                        j += 1
+                    break
+        j += 1
     idx, name, _ = resolve(words)
     if name is None:
         return False
@@ -2574,6 +2587,11 @@ CASES = [
     ('warn', 'pids=$(pgrep -f worker.py); show() { echo "$@"; }; show $pids'),
     ('warn', 'pids=$(pgrep -f worker.py); stop() { kill "$1"; }; stop 1234 "$pids"'),
     ('deny', """pids=$(pgrep -f worker.py); bash -c 'kill "$@"' _ $pids"""),
+    # review round 20 (PR #3)
+    ('deny', "ps -eo pid=,args= | grep -n worker.py | grep -v '^[[:space:]]*[0-9]* /bin/bash' | cut -d: -f2- | awk '{print $1}' | xargs kill"),
+    ('deny', "pgrep -f worker.py | xargs -P 4 -I{} sh -c 'kill {}'"),
+    ('deny', "pgrep -f worker.py | xargs -rP4 -I {} sh -c 'kill {}'"),
+    ('warn', "pgrep -f worker.py | xargs -P 4 -I{} sh -c 'echo {}'"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
