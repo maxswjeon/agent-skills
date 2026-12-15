@@ -1353,6 +1353,7 @@ class Scan:
         self.text = text
         self.hits, self.killers = [], []
         self.aliases = []                                # (shell, from var, to var): for p in $pids, a=$b
+        self.feeds = []                                  # (shell, var): $var printed into a kill (echo $v | xargs kill)
 
     def verdict(self, h):
         if h.how == 'loop':
@@ -1368,6 +1369,8 @@ class Scan:
                 if src in names and dst not in names and sees(c, h.ctx, src):
                     names.add(dst)
                     grew = True
+        if any(v in names and sees(c, h.ctx, v) for c, v in self.feeds):
+            return 'deny'                                # printed into xargs kill, or a here-string to it
         kills = [k for k in self.killers
                  if any(re.search(r'\$\{?%s\b' % re.escape(v), k.text) and sees(k.ctx, h.ctx, v) for v in names)]
         if not kills:
@@ -1422,12 +1425,14 @@ def constant_status(pl):
     return None if v is None or pl[0].subs else v != ('!' in lead)
 
 
-def subst_sink(cmd, wi, idx, name, lead, loopc=None):
+def subst_sink(cmd, wi, idx, name, lead, loopc=None, funcs=None):
     """Where the output of a substitution in word wi of cmd goes. In a loop condition (loopc) it
     is ('cond', loopc, status) when cmd's status follows from a self-match."""
     w = cmd.words
     if name and wi > idx and wi >= 0 and is_killer(name, w[idx + 1:]):
         return 'killcmd'                                 # a kill is a kill, in a loop condition too
+    if funcs and idx is not None and wi > idx >= 0 and w[idx] in funcs and pls_kill_args(funcs[w[idx]]):
+        return 'killcmd'                                 # f() { kill "$@"; }; f $(pgrep ...)
     if name in SHELLS and wi > idx >= 0:                 # sh -c 'kill "$@"' _ $(pgrep ...)
         a = w[idx + 1:]
         text = shell_c(name, a)
@@ -1552,9 +1557,13 @@ def snippet(f, text):
 def script_kills_args(text):
     """True when a shell script passes its positional arguments ("$@", $*, $1 ...) to a kill."""
     try:
-        pls = parse(text)
+        return pls_kill_args(parse(text))
     except (ValueError, IndexError):
         return False
+
+
+def pls_kill_args(pls):
+    """True when parsed commands (a script, a function body) pass "$@", $* or $N to a kill."""
     for p2 in pls:
         for c2 in p2:
             i2, n2, _ = resolve(c2.words)
@@ -1774,7 +1783,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
         for k, cmd in enumerate(pl):
             idx, name, lead = resolve(cmd.words)
             for wi, sub in cmd.subs:                     # the nearest consumer decides, a kill anywhere wins
-                imm = subst_sink(cmd, wi, idx, name, lead, loopc)
+                imm = subst_sink(cmd, wi, idx, name, lead, loopc, funcs)
                 sub_sink = 'killcmd' if 'killcmd' in (imm, sink) else imm if imm != 'subst' else sink or imm
                 analyze(sub, full, scan, depth + 1, sub_sink, None, env, ctx, True)
             w = cmd.words                                # PIDs copied from one variable into another
@@ -1823,6 +1832,18 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                         analyze(doc, ['bash -c ' + unlit(remote)] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
                 lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc, ctx)
+        refs = set()                                     # variables printed into this pipeline so far
+        for k, c in enumerate(pl):
+            i2, n2, _ = resolve(c.words)
+            a2 = c.words[i2 + 1:] if n2 else []
+            kills_input = bool(n2 and is_killer(n2, a2)) or bool(c.words and cmd_name(c.words[0]) == 'xargs'
+                                                                 and xargs_kills(c.words))
+            mine = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.redirs)))   # xargs kill <<< "$pids"
+            if kills_input and (refs or (mine and cmd_name(c.words[0]) == 'xargs')):
+                scan.feeds += [(ctx, v) for v in refs | mine]
+            elif n2 == 'read' and refs and read_var(a2):  # echo "$pids" | while read p
+                scan.aliases += [(ctx, v, read_var(a2)) for v in refs]
+            refs |= set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.words + c.redirs)))
         if loopc is not None:
             loopc.vals.append(loopc.cur)
             if last:                                     # judged at its done, once the body is read
@@ -2157,6 +2178,13 @@ CASES = [
     ('deny', 'pids=$(pgrep -f worker.py); for p in $pids; do kill "$p"; done'),
     ('warn', 'pids=$(pgrep -f worker.py); for p in $pids; do echo "$p"; done'),
     ('deny', 'pids=$(pgrep -f worker.py); list="$pids"; kill $list'),
+    # review round 12 (PR #3)
+    ('deny', 'cleanup() { kill "$@"; }; cleanup $(pgrep -f worker.py)'),
+    ('warn', 'show() { echo "$@"; }; show $(pgrep -f worker.py)'),
+    ('deny', """pids=$(pgrep -f worker.py); printf '%s\\n' "$pids" | xargs kill"""),
+    ('deny', 'pids=$(pgrep -f worker.py); echo "$pids" | while read p; do kill "$p"; done'),
+    ('deny', 'pids=$(pgrep -f worker.py); xargs kill <<< "$pids"'),
+    ('warn', 'pids=$(pgrep -f worker.py); echo "$pids" | wc -l'),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
