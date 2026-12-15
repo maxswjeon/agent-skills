@@ -8,6 +8,29 @@ Sangwan Jeon's own agent skills (the `SKILL.md` format Claude Code loads from `~
 | [loop-pr-comments](loop-pr-comments/) | Repeats address-pr-comments until Codex or a human approves, with a judge agent every 5 review rounds. Needs address-pr-comments. |
 | [cleanup-worktree](cleanup-worktree/) | Removes git worktrees and branches already merged into the integration branch, squash merges included. |
 
+## Hooks
+
+| Hook | What it does |
+|---|---|
+| [self_match_guard.py](hooks/self_match_guard.py) | `PreToolUse` for Bash and PowerShell. Blocks `pkill -f`, `kill $(pgrep -f ...)` and `ps ... \| grep ... \| xargs kill` when the pattern also matches the shell running the command (the Bash tool's wrapper, `sh -c`, the remote shell of `ssh`, `qm guest exec ... sh -c`), which makes the command kill itself. It also blocks `while`/`until` loops polling such a lookup, which never end. Follows `sh -c`, `ssh`, `sudo`, `docker`/`kubectl`/`qm` exec, `$(...)` and heredocs, and applies the lookup's own filters (`grep`, `awk`, `grep -v $$`, a per-PID `ps -p $p` check). It warns, without blocking, when such a lookup only feeds a count or a test. Python 3.8+, standard library only, `--self-test`. |
+
+Register it in `settings.json` (in `~/.claude`, or the directory `CLAUDE_CONFIG_DIR` points at), with the path of your clone:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [{ "type": "command", "command": "python3 ~/.claude/skills/hooks/self_match_guard.py", "timeout": 10 }]
+      }
+    ]
+  }
+}
+```
+
+`python3 hooks/self_match_guard.py --check 'pkill -f worker.py'` shows the decision for one command.
+
 ## Install
 
 Clone into your skills directory, or symlink the skills you want:

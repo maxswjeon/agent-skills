@@ -1,0 +1,1234 @@
+#!/usr/bin/env python3
+"""self_match_guard.py — Claude Code PreToolUse hook: refuse a process kill whose pattern also
+matches the shell that runs it.
+
+`pkill -f PAT`, `kill $(pgrep -f PAT)` and `ps ... | grep PAT | ... kill` test PAT against every
+process's full command line. The shell running the command carries the command text in its own
+command line: Claude Code's Bash tool wrapper, `bash -c`, the remote shell `ssh host '...'`
+starts, `qm guest exec ID -- sh -c "..."`, `docker exec c sh -c`, and every `$(...)` subshell.
+pgrep and pkill skip only their own process, so when PAT matches that text the command kills its
+own shell midway, counts the shell as a process that is still alive, or polls forever.
+
+The hook parses the command, follows sh -c, ssh, eval, sudo, docker/kubectl/qm/pct exec, $(...)
+and shell heredocs into the inner commands, works out which command lines each lookup can see on
+the machine it runs on, and applies the lookup's own filters (pgrep -f/-x/-i/-A/-P, grep
+-v/-E/-F/-i/-w/-x, awk /re/, `grep -v $$`, a per-PID `ps -p $p | grep -q` check) to them.
+
+  deny   a shell line survives and the result is killed (pkill, xargs kill, kill $(...), a
+         variable or loop variable that is killed), or it is the condition of a while/until
+         loop, which then never ends
+  warn   a shell line survives and the result is used otherwise: a count, an exit status,
+         $(...) that is not killed, xargs or while-read without a kill
+  allow  everything else, including a lookup whose output is only printed and anything the
+         parser cannot follow: the hook never blocks on its own failure
+
+  self_match_guard.py              hook mode: PreToolUse JSON on stdin, decision JSON on stdout
+  self_match_guard.py --check CMD  print the decision for CMD (stdin when CMD is omitted)
+  self_match_guard.py --self-test  offline checks
+
+A command containing `self-match-ok` is let through, for a false positive you have checked.
+"""
+import collections
+import json
+import re
+import shlex
+import sys
+
+OVERRIDE = 'self-match-ok'
+SHELL = 'the shell running it'
+# Claude Code's Bash tool runs `<shell> -c "source <snapshot> && eval '<command>' && pwd -P >| ..."`
+# with every ' of the command written as '"'"'. This is that command line, as pgrep sees it.
+WRAPPER = ("/bin/bash -c source /home/user/.claude/shell-snapshots/snapshot-bash.sh 2>/dev/null || true "
+           "&& eval '%s' < /dev/null && pwd -P >| /tmp/claude-cwd")
+WRAPPER_HEAD = WRAPPER.split('%s')[0]
+# process names above a Bash tool command: its shell, and Claude Code
+TOP_NAMES = [(SHELL, 'bash'), (SHELL, 'zsh'), ('Claude Code itself, an ancestor of this command', 'claude')]
+KILLERS = {'kill', 'pkill', 'killall', 'skill', 'taskkill', 'stop-process'}
+GREPS = {'grep', 'egrep', 'fgrep'}
+SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'mksh', 'fish'}
+PWSH = {'pwsh', 'powershell'}
+C_RUNNERS = {'su', 'runuser', 'flock', 'script'}          # run the argument of -c / --command
+DECLARERS = {'export', 'local', 'readonly', 'declare', 'typeset'}
+LEAD = {'!', '{', '}', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time'}
+# wrapper: (option letters that take an argument, positional arguments before the command)
+WRAPPERS = {
+    'sudo': ('ugpCDhUrtT', 0), 'doas': ('uC', 0), 'command': ('', 0), 'exec': ('a', 0),
+    'builtin': ('', 0), 'nohup': ('', 0), 'nice': ('n', 0), 'ionice': ('cnp', 0),
+    'timeout': ('sk', 1), 'env': ('uCS', 0), 'stdbuf': ('ioe', 0), 'setsid': ('', 0),
+    'chrt': ('', 1), 'taskset': ('', 1), 'xargs': ('IdEnLPsa', 0), 'busybox': ('', 0),
+    'unbuffer': ('', 0),
+}
+PARENT_WRAPPERS = {'sudo', 'doas', 'timeout', 'xargs', 'unbuffer'}   # stay alive as the parent
+EXEC_LAUNCHERS = {'docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'lxc', 'incus', 'pct', 'qm',
+                  'lxc-attach'}
+DOCKER_ARG = {'-e', '--env', '-u', '--user', '-w', '--workdir', '--env-file', '--detach-keys'}
+SSH_ARG = set('BbcDEeFIiJLlmOoPpQRSWw')
+PG_ARG_SHORT = set('dgGPstuUFrqO')
+PG_ARG_LONG = {'delimiter', 'pgroup', 'group', 'parent', 'session', 'terminal', 'euid', 'uid',
+               'pidfile', 'signal', 'ns', 'nslist', 'cgroup', 'env', 'older', 'queue', 'runstates'}
+PG_RESTRICT_LONG = {'parent', 'pgroup', 'session', 'terminal', 'pidfile', 'cgroup'}
+PS_ARG_LONG = {'pid', 'ppid', 'sid', 'quick-pid', 'tty', 'format', 'sort', 'cols', 'columns',
+               'rows', 'width', 'group', 'Group', 'user', 'User', 'pgrp'}
+PS_SELECT_LONG = {'pid', 'ppid', 'sid', 'quick-pid', 'tty', 'pgrp'}
+ASSIGN = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\+?=')
+VAR = re.compile(r'\$[\w{($]')
+NAME_REF = re.compile(r'\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))')
+VAR_WORD = re.compile(r'^\$\{?([A-Za-z_]\w*)\}?$')
+PROC_CMDLINE = re.compile(r'/proc/\$\{?([A-Za-z_]\w*)\}?/cmdline')
+UNPRINTABLE = re.compile(r'[\x00-\x1f\x7f]')
+OPS = re.compile(r'\|\||&&|;;&|;;|;&|\|&|>>|<<<|<<-|<<|&>>|&>|>&|<&|>\||<>|[|&;<>()\n]')
+REDIRS = {'<', '>', '>>', '<<', '<<-', '<<<', '&>', '&>>', '>&', '<&', '>|', '<>'}
+POSIX_CLASSES = {
+    '[:alpha:]': 'a-zA-Z', '[:digit:]': '0-9', '[:alnum:]': 'a-zA-Z0-9', '[:upper:]': 'A-Z',
+    '[:lower:]': 'a-z', '[:space:]': r'\s', '[:blank:]': r' \t', '[:xdigit:]': '0-9A-Fa-f',
+    '[:punct:]': r'!-/:-@\[-`{-~', '[:word:]': r'\w',
+}
+
+
+# ---------------------------------------------------------------- shell lexer
+
+def match_paren(text, k):
+    """text[k] == '('. Return the index of the matching ')', skipping quoted parts."""
+    depth, i, n = 0, k, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                break
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == '\\' else 1
+            i += 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError('unbalanced (')
+
+
+def match_backtick(text, k):
+    i = k + 1
+    while i < len(text):
+        if text[i] == '\\':
+            i += 2
+            continue
+        if text[i] == '`':
+            return i
+        i += 1
+    raise ValueError('unbalanced `')
+
+
+def lex(text, env=None):
+    """Split shell text into ('w', word, substitutions) and ('op', operator) tokens, plus the
+    heredoc bodies in operator order. Quotes are removed and $NAME is replaced where env knows
+    NAME; the bodies of $(...), `...`, <(...) and >(...) are returned as substitutions: text the
+    shell runs in a subshell."""
+    toks, docs, pending = [], [], []
+    st = {'word': None, 'subs': [], 'delim': None}
+    i, n = 0, len(text)
+
+    def add(s):
+        st['word'] = (st['word'] or '') + s
+
+    def flush():
+        if st['word'] is not None:
+            if st['delim']:
+                pending.append((st['word'], st['delim']))
+                st['delim'] = None
+            toks.append(('w', st['word'], st['subs']))
+        st['word'], st['subs'] = None, []
+
+    def known(j):
+        m = NAME_REF.match(text, j) if env else None
+        if m and (m.group(1) or m.group(2)) in env:
+            return env[m.group(1) or m.group(2)], m.end()
+        return None
+
+    while i < n:
+        c = text[i]
+        if c in ' \t\r':
+            flush()
+            i += 1
+        elif c == '#' and st['word'] is None:
+            j = text.find('\n', i)
+            i = n if j < 0 else j
+        elif c == '\\':
+            if not text.startswith('\n', i + 1):
+                add(text[i + 1:i + 2])
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise ValueError('unterminated quote')
+            add(text[i + 1:j])
+            i = j + 1
+        elif c == '"':
+            i += 1
+            buf = []
+            while True:
+                if i >= n:
+                    raise ValueError('unterminated quote')
+                d = text[i]
+                x = known(i) if d == '$' else None
+                if d == '"':
+                    i += 1
+                    break
+                if x:
+                    buf.append(x[0])
+                    i = x[1]
+                elif d == '\\' and i + 1 < n and text[i + 1] in '"\\$`\n':
+                    if text[i + 1] != '\n':
+                        buf.append(text[i + 1])
+                    i += 2
+                elif text.startswith('$(', i):
+                    j = match_paren(text, i + 1)
+                    if not text.startswith('$((', i):
+                        st['subs'].append(text[i + 2:j])
+                    buf.append(text[i:j + 1])
+                    i = j + 1
+                elif d == '`':
+                    j = match_backtick(text, i)
+                    st['subs'].append(text[i + 1:j])
+                    buf.append(text[i:j + 1])
+                    i = j + 1
+                else:
+                    buf.append(d)
+                    i += 1
+            add(''.join(buf))
+        elif c == '$' and known(i):
+            v, i = known(i)
+            add(v)
+        elif text.startswith('$(', i):
+            j = match_paren(text, i + 1)
+            if not text.startswith('$((', i):
+                st['subs'].append(text[i + 2:j])
+            add(text[i:j + 1])
+            i = j + 1
+        elif c == '`':
+            j = match_backtick(text, i)
+            st['subs'].append(text[i + 1:j])
+            add(text[i:j + 1])
+            i = j + 1
+        elif c in '<>' and text.startswith('(', i + 1):
+            j = match_paren(text, i + 1)
+            flush()
+            toks.append(('w', text[i:j + 1], [text[i + 2:j]]))
+            i = j + 1
+        elif c in '|&;<>()\n':
+            op = OPS.match(text, i).group()
+            if (op[0] in '<>' or op.startswith('&>')) and (st['word'] or '').isdigit() and not st['subs']:
+                st['word'] = None                      # the fd number of 2>/dev/null
+            flush()
+            toks.append(('op', op))
+            i += len(op)
+            if op in ('<<', '<<-'):
+                st['delim'] = op
+            if op == '\n' and pending:
+                for delim, kind in pending:
+                    body = []
+                    while i < n:
+                        j = text.find('\n', i)
+                        j = n if j < 0 else j
+                        line, i = text[i:j], min(j + 1, n)
+                        if (line.lstrip('\t') if kind == '<<-' else line) == delim:
+                            break
+                        body.append(line)
+                    docs.append('\n'.join(body))
+                pending.clear()
+        else:
+            add(c)
+            i += 1
+    flush()
+    return toks, docs
+
+
+class Cmd:
+    def __init__(self):
+        self.words, self.subs, self.docs, self.redirs = [], [], [], []   # subs: (word index or -1, text)
+        self.redirected = False
+
+
+class Pipeline(list):
+    sep = None                                           # the operator that ends it
+
+
+def parse(text, env=None):
+    toks, docs = lex(text, env)
+    out, st = [], {'pl': Pipeline(), 'cmd': None}
+    target, nd = False, 0
+
+    def cmd():
+        if st['cmd'] is None:
+            st['cmd'] = Cmd()
+        return st['cmd']
+
+    def close_cmd():
+        c = st['cmd']
+        if c is not None and (c.words or c.docs or c.subs):
+            st['pl'].append(c)
+        st['cmd'] = None
+
+    def close_pl(sep):
+        close_cmd()
+        if st['pl']:
+            st['pl'].sep = sep
+            out.append(st['pl'])
+        st['pl'] = Pipeline()
+
+    for t in toks:
+        if t[0] == 'op':
+            op = t[1]
+            if op in ('|', '|&'):
+                close_cmd()
+            elif op in REDIRS:
+                cmd().redirected = True
+                if op in ('<<', '<<-'):
+                    if nd < len(docs):
+                        cmd().docs.append(docs[nd])
+                    nd += 1
+                target = True
+            else:
+                close_pl(op)
+            continue
+        c = cmd()
+        if target:                                       # redirect target: not an argument
+            target = False
+            c.redirs.append(t[1])
+            c.subs += [(-1, s) for s in t[2]]
+            continue
+        c.subs += [(len(c.words), s) for s in t[2]]
+        c.words.append(t[1])
+    close_pl(None)
+    return out
+
+
+def cmd_name(w):
+    n = w.replace('\\', '/').rsplit('/', 1)[-1].lower()
+    return n[:-4] if n.endswith('.exe') else n
+
+
+def proc_name(cmdline):
+    """The process name (comm, 15 characters) pgrep matches without -f."""
+    return cmd_name(cmdline.split(' ', 1)[0])[:15]
+
+
+def resolve(words):
+    """(index, name, leading keywords) of the command word, past assignments, keywords and
+    wrappers such as sudo, env, timeout and xargs. (None, None, lead) when there is none."""
+    i, lead = 0, []
+    while i < len(words):
+        w = words[i]
+        if w in LEAD:
+            lead.append(w)
+            i += 1
+            continue
+        if ASSIGN.match(w):
+            i += 1
+            continue
+        name = cmd_name(w)
+        if name == 'command' and words[i + 1:i + 2] and words[i + 1] in ('-v', '-V'):
+            return None, None, lead
+        if name in WRAPPERS:
+            argopts, skip = WRAPPERS[name]
+            i += 1
+            while i < len(words):
+                t = words[i]
+                if t == '--':
+                    i += 1
+                    break
+                if t.startswith('-') and len(t) > 1:
+                    i += 2 if len(t) == 2 and t[1] in argopts else 1
+                    continue
+                if ASSIGN.match(t):
+                    i += 1
+                    continue
+                if skip:
+                    skip -= 1
+                    i += 1
+                    continue
+                break
+            continue
+        return i, name, lead
+    return None, None, lead
+
+
+def is_killer(name, args):
+    return name in KILLERS and not (name == 'kill' and args[:1] and args[0] in ('-0', '-l', '-L'))
+
+
+def literal_env(pipelines):
+    """NAME=value assignments with a literal value, so a later "$NAME" pattern can be read."""
+    env = {}
+    for pl in pipelines:
+        for c in pl:
+            idx, name, _ = resolve(c.words)
+            words = c.words if idx is None else c.words[idx + 1:] if name in DECLARERS else c.words[:idx]
+            for w in words:
+                m = ASSIGN.match(w)
+                if m and '$' not in w and '`' not in w:
+                    env[m.group(1)] = w[m.end():]
+    return env
+
+
+# ---------------------------------------------------------------- nested commands
+
+def ssh_remote(args, argset=SSH_ARG):
+    """The remote command string of an ssh invocation, or None for a login shell."""
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == '--':
+            j += 1
+            break
+        if a.startswith('-') and len(a) > 1:
+            for k, ch in enumerate(a[1:]):
+                if ch in argset:
+                    if k == len(a) - 2:
+                        j += 1
+                    break
+            j += 1
+            continue
+        break
+    rest = args[j + 1:]
+    return ' '.join(rest) if rest else None
+
+
+def shell_c(name, args):
+    """The -c command text of a shell invocation, or None."""
+    if name in PWSH:
+        for j, a in enumerate(args):
+            if a.lower() in ('-c', '-command'):
+                return ' '.join(args[j + 1:]) or None
+        return None
+    cflag, j = False, 0
+    while j < len(args):
+        a = args[j]
+        if a == '--':
+            j += 1
+            break
+        if a[:1] in '-+' and len(a) > 1:
+            if a.startswith('--'):
+                j += 2 if a in ('--rcfile', '--init-file') else 1
+                continue
+            if 'c' in a[1:]:
+                cflag = True
+            j += 2 if a in ('-o', '+o', '-O', '+O') else 1
+            continue
+        break
+    return args[j] if cflag and j < len(args) else None
+
+
+def runs(name, args, argv):
+    """Shell text this command runs: [(text, mode, command line)]. mode is 'same' (this shell,
+    eval), 'local' (a child shell on this machine) or 'remote' (another machine or container,
+    where only the given command line is visible)."""
+    if name in SHELLS or name in PWSH:
+        t = shell_c(name, args)
+        return [(t, 'local', ' '.join(argv))] if t else []
+    if name == 'eval':
+        return [(' '.join(args), 'same', None)]
+    if name in C_RUNNERS:
+        for j, a in enumerate(args):
+            if a in ('-c', '--command') and j + 1 < len(args):
+                return [(args[j + 1], 'local', ' '.join(argv))]
+            if a.startswith('--command='):
+                return [(a.split('=', 1)[1], 'local', ' '.join(argv))]
+        return []
+    if name in ('ssh', 'autossh'):
+        remote = ssh_remote(args, SSH_ARG | {'M'} if name == 'autossh' else SSH_ARG)
+        return [(remote, 'remote', 'bash -c ' + remote)] if remote else []
+    if name == 'vagrant' and args[:1] == ['ssh']:
+        for j, a in enumerate(args):
+            if a in ('-c', '--command') and j + 1 < len(args):
+                return [(args[j + 1], 'remote', 'bash -c ' + args[j + 1])]
+        return []
+    if name in EXEC_LAUNCHERS:
+        if name == 'qm':
+            if args[:2] != ['guest', 'exec']:
+                return []
+            if '--' in args:
+                inner = args[args.index('--') + 1:]
+            else:
+                j = 3
+                while j < len(args) and args[j].startswith('--'):
+                    j += 2
+                inner = args[j:]
+        elif name != 'lxc-attach' and 'exec' not in args[:2]:
+            return []
+        elif '--' in args:
+            inner = args[args.index('--') + 1:]
+        elif name in ('docker', 'podman', 'nerdctl'):
+            j = args.index('exec') + 1
+            while j < len(args) and args[j].startswith('-'):
+                j += 2 if args[j] in DOCKER_ARG else 1
+            inner = args[j + 1:]
+        else:
+            return []
+        # the launched program is the process there; a shell in it is added by its own -c
+        return [(shlex.join(inner), 'remote', None)] if inner else []
+    return []
+
+
+def stdin_shell(name, args):
+    """True when this command is a shell reading its script from stdin (a heredoc)."""
+    return (name in SHELLS or name in PWSH) and shell_c(name, args) is None
+
+
+# ---------------------------------------------------------------- pattern matching
+
+def to_py(pat, dialect):
+    if dialect == 'fixed':
+        return re.escape(pat)
+    if dialect == 'bre':
+        out, i = [], 0
+        while i < len(pat):
+            c = pat[i]
+            if c == '\\' and i + 1 < len(pat):
+                nxt = pat[i + 1]
+                out.append(nxt if nxt in '|+?(){}' else c + nxt)
+                i += 2
+                continue
+            out.append('\\' + c if c in '|+?(){}' else c)
+            i += 1
+        pat = ''.join(out)
+    pat = pat.replace(r'\<', r'\b').replace(r'\>', r'\b')
+    for k, v in POSIX_CLASSES.items():
+        pat = pat.replace(k, v)
+    return pat
+
+
+class Filter:
+    def __init__(self, pats, dialect, icase=False, invert=False, word=False, line=False, dotall=False):
+        parts = []
+        for p in pats:
+            q = to_py(p, dialect)
+            try:
+                re.compile(q)
+            except re.error:
+                q = re.escape(p)
+            parts.append('(?:%s)' % q)
+        rx = '|'.join(parts) or '(?!)'
+        if word:
+            rx = r'(?<!\w)(?:%s)(?!\w)' % rx
+        if line:
+            rx = r'\A(?:%s)\Z' % rx
+        self.rx = re.compile(rx, (re.I if icase else 0) | (re.S if dotall else 0))
+        self.invert = invert
+
+    def keeps(self, text):
+        return bool(self.rx.search(text)) != self.invert
+
+
+def pgrep_spec(args):
+    s = {'full': False, 'exact': False, 'icase': False, 'noanc': False, 'restricted': False,
+         'count': False, 'pattern': None}
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == '--':
+            if j + 1 < len(args) and s['pattern'] is None:
+                s['pattern'] = args[j + 1]
+            break
+        if a.startswith('--'):
+            nm, eq, _ = a[2:].partition('=')
+            if nm == 'full':
+                s['full'] = True
+            elif nm == 'exact':
+                s['exact'] = True
+            elif nm == 'ignore-case':
+                s['icase'] = True
+            elif nm == 'ignore-ancestors':
+                s['noanc'] = True
+            elif nm == 'count':
+                s['count'] = True
+            elif nm == 'inverse':
+                return None
+            elif nm in PG_RESTRICT_LONG:
+                s['restricted'] = True
+            j += 2 if nm in PG_ARG_LONG and not eq else 1
+            continue
+        if a.startswith('-') and len(a) > 1:
+            body = a[1:]
+            if body.isdigit() or (len(body) > 1 and body.isupper()):    # pkill -9, -KILL, -USR1
+                j += 1
+                continue
+            for q, ch in enumerate(body):
+                if ch == 'f':
+                    s['full'] = True
+                elif ch == 'x':
+                    s['exact'] = True
+                elif ch == 'i':
+                    s['icase'] = True
+                elif ch == 'A':
+                    s['noanc'] = True
+                elif ch == 'c':
+                    s['count'] = True
+                elif ch == 'v':
+                    return None
+                elif ch in PG_ARG_SHORT:
+                    if ch in 'PgstF':
+                        s['restricted'] = True
+                    if q == len(body) - 1:
+                        j += 1
+                    break
+            j += 1
+            continue
+        if s['pattern'] is None:
+            s['pattern'] = a
+        j += 1
+    return s
+
+
+def ps_spec(args):
+    """(selects given processes only, prints full command lines) for a ps invocation."""
+    selected = full = False
+    fmt = []
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a.startswith('--'):
+            nm, eq, val = a[2:].partition('=')
+            if not eq and nm in PS_ARG_LONG:
+                j += 1
+                val = args[j] if j < len(args) else ''
+            if nm in PS_SELECT_LONG:
+                selected = True
+            elif nm == 'format':
+                fmt.append(val)
+        elif a.startswith('-') and len(a) > 1:
+            body = a[1:]
+            for q, ch in enumerate(body):
+                if ch in 'fF':
+                    full = True
+                if ch in 'pqCsgt':
+                    selected = True
+                if ch in 'pqCsgtGuUoOk':
+                    val = body[q + 1:]
+                    if not val:
+                        j += 1
+                        val = args[j] if j < len(args) else ''
+                    if ch in 'oO':
+                        fmt.append(val)
+                    break
+        elif re.fullmatch(r'[\d,]+', a):
+            selected = True                              # ps 1234: those PIDs
+        else:
+            full = True                                  # BSD style (aux, ax, ww) prints COMMAND
+            if a.rstrip('w').endswith('o') and j + 1 < len(args):
+                j += 1
+                fmt.append(args[j])
+        j += 1
+    if fmt:
+        fields = [f.split('=')[0].strip().lower() for v in fmt for f in re.split(r'[,\s]+', v) if f]
+        full = any(f in ('args', 'cmd', 'command', '%a') for f in fields)
+    return selected, full
+
+
+GREP_LONG_ARG = {'max-count', 'after-context', 'before-context', 'context', 'label', 'devices',
+                 'directories', 'binary-files', 'include', 'exclude', 'exclude-dir', 'group-separator'}
+
+
+def grep_filters(name, args):
+    """[Filter] for a grep stage; None when it filters nothing we can read (an inverted unknown
+    pattern), 'unknown' for a positive pattern known only at run time, 'noself' for grep -v $$."""
+    dialect = {'egrep': 'ere', 'fgrep': 'fixed'}.get(name, 'bre')
+    icase = inv = word = line = False
+    pats, ops, j, fromfile = [], [], 0, False
+    while j < len(args):
+        a = args[j]
+        if a == '--':
+            ops += args[j + 1:]
+            break
+        if a.startswith('--'):
+            nm, eq, val = a[2:].partition('=')
+            if nm in ('extended-regexp', 'perl-regexp'):
+                dialect = 'ere'
+            elif nm == 'fixed-strings':
+                dialect = 'fixed'
+            elif nm == 'basic-regexp':
+                dialect = 'bre'
+            elif nm == 'ignore-case':
+                icase = True
+            elif nm == 'invert-match':
+                inv = True
+            elif nm == 'word-regexp':
+                word = True
+            elif nm == 'line-regexp':
+                line = True
+            elif nm in ('regexp', 'file'):
+                if not eq:
+                    j += 1
+                    val = args[j] if j < len(args) else ''
+                if nm == 'file':
+                    fromfile = True
+                else:
+                    pats.append(val)
+            elif nm in GREP_LONG_ARG and not eq:
+                j += 1
+            j += 1
+            continue
+        if a.startswith('-') and len(a) > 1 and not a[1:].isdigit():
+            body = a[1:]
+            for q, ch in enumerate(body):
+                if ch in 'EP':
+                    dialect = 'ere'
+                elif ch == 'F':
+                    dialect = 'fixed'
+                elif ch == 'G':
+                    dialect = 'bre'
+                elif ch in 'iy':
+                    icase = True
+                elif ch == 'v':
+                    inv = True
+                elif ch == 'w':
+                    word = True
+                elif ch == 'x':
+                    line = True
+                elif ch in 'efmABCdD':
+                    val = body[q + 1:]
+                    if not val:
+                        j += 1
+                        val = args[j] if j < len(args) else ''
+                    if ch == 'e':
+                        pats.append(val)
+                    elif ch == 'f':
+                        fromfile = True
+                    break
+            j += 1
+            continue
+        ops.append(a)
+        j += 1
+    if not pats and not fromfile:
+        if not ops:
+            return None
+        pats = [ops[0]]
+    if fromfile or any(VAR.search(p) for p in pats):     # known only at run time
+        if inv:
+            return 'noself' if any('$$' in p for p in pats) else None
+        return 'unknown'
+    return [Filter(pats, dialect, icase, inv, word, line)]
+
+
+def grep_counts(args):
+    return any(a == '--count' or (a.startswith('-') and not a.startswith('--') and 'c' in a[1:]
+                                  and not a[1:2].isdigit()) for a in args)
+
+
+AWK_RE = re.compile(r'(!~\s*|!\s*|~\s*|^\s*|[(&|{]\s*)/((?:\\.|\[[^\]]*\]|[^/\\\n\[])+)/')
+
+
+def awk_filters(args):
+    j, prog = 0, None
+    while j < len(args):
+        a = args[j]
+        if a == '--':
+            prog = args[j + 1] if j + 1 < len(args) else None
+            break
+        if a in ('-F', '-v'):
+            j += 2
+            continue
+        if a == '-f' or a.startswith('--file'):
+            return None
+        if a.startswith('-') and len(a) > 1:
+            j += 1
+            continue
+        prog = a
+        break
+    if not prog:
+        return None
+    fs = []
+    for m in AWK_RE.finditer(prog):
+        inv = m.group(1).lstrip().startswith('!')
+        if re.search(r'\$[{A-Za-z_]', m.group(2)):        # a shell variable in the regex
+            if not inv:
+                return 'unknown'
+            continue
+        fs.append(Filter([m.group(2)], 'ere', invert=inv))
+    return fs or None
+
+
+def filters(name, args):
+    if name in GREPS:
+        return grep_filters(name, args)
+    if name in ('awk', 'gawk', 'mawk', 'nawk'):
+        return awk_filters(args)
+    return None
+
+
+# ---------------------------------------------------------------- analysis
+
+def short(s, n=100):
+    s = ' '.join(s.split())
+    return s if len(s) <= n else s[:n - 1] + '…'
+
+
+class Hit:
+    def __init__(self, desc, label, snip, how, cands):
+        self.desc, self.label, self.snip, self.how, self.cands = desc, label, snip, how, cands
+
+
+def guarded(text, var):
+    """True when text compares $var with $$ (`[ "$p" != "$$" ] && kill "$p"`)."""
+    v, d = r'"?\$\{?%s\}?"?' % re.escape(var), r'"?\$\$"?'
+    return re.search(r'%s\s*(?:!=|-ne)\s*%s|%s\s*(?:!=|-ne)\s*%s' % (v, d, d, v), text) is not None
+
+
+class Scan:
+    def __init__(self, text):
+        self.text = text
+        self.hits, self.killers = [], []
+        self.checks = collections.defaultdict(list)      # var -> [[Filter]] from per-PID checks
+
+    def verdict(self, h):
+        if h.how in ('pkill', 'killcmd', 'pipe-kill', 'loop'):
+            return 'deny'
+        if h.how.startswith('var:'):
+            var = h.how[4:]
+            if not any(re.search(r'\$\{?%s\b' % re.escape(var), k) for k in self.killers):
+                return 'warn'
+            if guarded(self.text, var):
+                return 'allow'
+            cands = h.cands
+            for fs in self.checks.get(var, []):           # `ps -p $p -o args= | grep -q X && kill $p`
+                cands = [(lab, t) for lab, t in cands if all(f.keeps(t) for f in fs)]
+            return 'deny' if cands else 'allow'
+        return 'warn'
+
+
+def subst_sink(cmd, wi, idx, name, lead):
+    """Where the output of a substitution in word wi of cmd goes."""
+    w = cmd.words
+    if set(lead) & {'while', 'until'}:
+        return 'loop'
+    if wi < 0:
+        return 'subst'
+    if w and w[0] == 'for' and len(w) > 2 and w[2] == 'in' and wi > 2:
+        return 'var:' + w[1]
+    m = ASSIGN.match(w[wi])
+    if m:
+        return 'var:' + m.group(1)
+    if name and wi > idx and is_killer(name, w[idx + 1:]):
+        return 'killcmd'
+    return 'subst'
+
+
+def register_check(pl, scan):
+    """Record `ps -p $p -o args= | grep X` or `tr ... < /proc/$p/cmdline | grep X` as a check
+    that a PID in $p must pass before it is killed."""
+    if len(pl) < 2:
+        return
+    i0, n0, _ = resolve(pl[0].words)
+    if n0 is None:
+        return
+    var = None
+    if n0 == 'ps':
+        a = pl[0].words[i0 + 1:]
+        for j, w in enumerate(a):
+            nxt = a[j + 1] if w in ('-p', '--pid', '-q', 'p') and j + 1 < len(a) else w[2:] if w.startswith('-p') else ''
+            m = VAR_WORD.match(nxt)
+            if m:
+                var = m.group(1)
+                break
+    else:
+        for w in pl[0].words + pl[0].redirs:
+            m = PROC_CMDLINE.search(w)
+            if m:
+                var = m.group(1)
+                break
+    if not var:
+        return
+    fs_all = []
+    for c in pl[1:]:
+        i2, n2, _ = resolve(c.words)
+        fs = filters(n2, c.words[i2 + 1:]) if n2 else None
+        if isinstance(fs, list):
+            fs_all += fs
+    if fs_all:
+        scan.checks[var].append(fs_all)
+
+
+def read_var(args):
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a in ('-d', '-n', '-N', '-p', '-t', '-u'):
+            j += 2
+            continue
+        if a == '-a':
+            return args[j + 1] if j + 1 < len(args) else None
+        if a.startswith('-'):
+            j += 1
+            continue
+        return a
+    return None
+
+
+def snippet(f, text):
+    m = f.rx.search(text) if f is not None else None
+    s, e = m.span() if m else (0, 0)
+    return short(text[max(0, s - 30):e + 30], 90)
+
+
+def lookup(pl, k, name, args, targets, scan, sink, lead):
+    cands = [(SHELL, t) for t in targets]
+    peers = [('`%s` in the same pipeline' % short(' '.join(c.words), 40), ' '.join(c.words))
+             for j, c in enumerate(pl) if j != k and c.words]
+    count = False
+    if name == 'ps':
+        selected, full = ps_spec(args)
+        if selected or not full:
+            return
+        cands = [(lab, UNPRINTABLE.sub('?', t)) for lab, t in cands + peers]
+        cands.append(('`ps` itself', ' '.join(pl[k].words)))
+        first, desc = None, ' | '.join(' '.join(c.words) for c in pl[k:])
+    else:
+        spec = pgrep_spec(args)
+        if not spec or spec['restricted'] or spec['pattern'] is None or VAR.search(spec['pattern']):
+            return
+        first = Filter([spec['pattern']], 'ere', spec['icase'], line=spec['exact'], dotall=True)
+        anc, sib = cands, peers
+        if not spec['full']:                             # without -f only the process name counts
+            anc = [ln for lab, t in anc
+                   for ln in (TOP_NAMES if t.startswith(WRAPPER_HEAD) else [(lab, proc_name(t))])]
+            sib = [(lab, proc_name(t)) for lab, t in sib]
+        cands = [(lab, t) for lab, t in ([] if spec['noanc'] else anc) + sib if first.keeps(t)]
+        desc, count = '%s %s' % (name, ' '.join(args)), spec['count']
+    filtered, how = False, None
+    for c in pl[k + 1:]:
+        i2, n2, _ = resolve(c.words)
+        a2 = c.words[i2 + 1:] if n2 else []
+        if n2 and is_killer(n2, a2):
+            how = how or 'pipe-kill'
+        elif n2 == 'read':
+            v = read_var(a2)
+            how = how or ('var:' + v if v else 'pipe')
+        elif c.words and cmd_name(c.words[0]) in ('xargs', 'parallel'):
+            how = how or 'pipe'
+        if n2 == 'wc' or (n2 in GREPS and grep_counts(a2)):
+            count = True
+        fs = filters(n2, a2) if n2 else None
+        if fs == 'unknown':
+            return
+        if fs == 'noself':
+            cands = [(lab, t) for lab, t in cands if lab != SHELL]
+            continue
+        if not fs:
+            continue
+        filtered = True
+        if first is None:
+            first = next((f for f in fs if not f.invert), None)
+        cands = [(lab, t) for lab, t in cands if all(f.keeps(t) for f in fs)]
+    if (name == 'ps' and not filtered) or not cands:
+        return
+    if name == 'pkill':
+        how = 'pkill'
+    elif how:
+        pass
+    elif sink:
+        how = sink
+    elif set(lead) & {'while', 'until'}:
+        how = 'loop'
+    elif pl.sep in ('&&', '||') or set(lead) & {'if', 'elif', '!'}:
+        how = 'status'
+    elif count:
+        how = 'count'
+    else:
+        return
+    label, text = cands[0]
+    scan.hits.append(Hit(short(desc), label, snippet(first, text), how, cands))
+
+
+def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None):
+    """Record in scan every self-matching lookup in text. targets: the command lines of the
+    processes on this machine that run text; own: the command line of a shell started just to
+    run text, which it leaves by exec when text is one simple command."""
+    if depth > 12 or not text:
+        return
+    try:
+        pipelines = parse(text, env)
+        local = literal_env(pipelines)
+        if local:
+            env = dict(env or {}, **local)
+            pipelines = parse(text, env)
+    except (ValueError, IndexError):
+        return                                           # cannot follow it: allow
+    single = (own is not None and len(pipelines) == 1 and len(pipelines[0]) == 1
+              and not pipelines[0][0].redirected and pipelines[0].sep in (None, '\n'))
+    full = targets + [own] if own else targets
+    here = targets if single else full
+    for pl in pipelines:
+        register_check(pl, scan)
+        for k, cmd in enumerate(pl):
+            idx, name, lead = resolve(cmd.words)
+            for wi, sub in cmd.subs:
+                analyze(sub, full, scan, depth + 1, sink or subst_sink(cmd, wi, idx, name, lead), None, env)
+            if name is None:
+                continue
+            args, argv = cmd.words[idx + 1:], cmd.words[idx:]
+            near = here + [' '.join(cmd.words[j:]) for j in range(idx)
+                           if cmd_name(cmd.words[j]) in PARENT_WRAPPERS]
+            if is_killer(name, args):
+                scan.killers.append(' '.join(argv))
+            for inner, mode, line in runs(name, args, argv):
+                if mode == 'remote':
+                    analyze(inner, [], scan, depth + 1, sink, line, env)
+                else:
+                    analyze(inner, near, scan, depth + 1, sink, line, env)
+            for doc in cmd.docs:
+                if stdin_shell(name, args):
+                    analyze(doc, near + [' '.join(argv)], scan, depth + 1, sink, None, env)
+                elif name in ('ssh', 'autossh'):
+                    remote = ssh_remote(args)
+                    rw = remote.split() if remote else []
+                    ri, rn, _ = resolve(rw)
+                    if remote is None or (rn and stdin_shell(rn, rw[ri + 1:])):
+                        analyze(doc, ['bash -c ' + remote] if remote else [], scan, depth + 1, sink, None, env)
+            if name in ('pgrep', 'pkill', 'ps'):
+                lookup(pl, k, name, args, near, scan, sink, lead)
+
+
+DENY_FIX = (
+    "pgrep and pkill skip only their own process, and ps lists every command line. The shell "
+    "running this command (Claude Code's Bash wrapper, bash -c / sh -c, the remote shell of ssh, "
+    "a $(...) subshell) has the whole command text in its command line, so it is selected too.\n"
+    "Fix it, then rerun:\n"
+    "- make the pattern miss the command text: bracket one character (pkill -f '[w]orker.py') and "
+    "keep the plain string out of the rest of the command (echo, case patterns, paths, comments);\n"
+    "- or exclude ancestors with pgrep -A / pkill -A (procps-ng 4.0.3 and later);\n"
+    "- or kill the PIDs you already looked up (kill 1234 1235), or select by parent (pkill -P PPID).\n"
+    "Add the comment `# self-match-ok` only after checking that no shell can match."
+)
+
+
+def decide(command, tool='Bash'):
+    """None, or the PreToolUse hookSpecificOutput for command."""
+    if OVERRIDE in command:
+        return None
+    scan = Scan(command)
+    top = WRAPPER % command.replace("'", "'\"'\"'") if tool == 'Bash' else command
+    analyze(command, [top], scan)
+    deny = [h for h in scan.hits if scan.verdict(h) == 'deny']
+    warn = [h for h in scan.hits if scan.verdict(h) == 'warn']
+    out = {'hookEventName': 'PreToolUse'}
+    if deny:
+        lines = ['self-match-guard blocked this command: it would kill, or wait forever on, its own shell.']
+        for h in deny[:3]:
+            lines.append('- `%s` also matches %s: "%s"%s' % (
+                h.desc, h.label, h.snip, ' (as a loop condition it never turns false)' if h.how == 'loop' else ''))
+        out.update(permissionDecision='deny', permissionDecisionReason='\n'.join(lines) + '\n' + DENY_FIX)
+        return out
+    if warn:
+        h = warn[0]
+        out['additionalContext'] = (
+            'self-match-guard: `%s` also matches %s ("%s"), so its PID list, count or exit status '
+            'includes the shell running this command. If you rely on the result, bracket one '
+            'character of the pattern and keep the plain string out of the rest of the command, '
+            'or use pgrep -A.' % (h.desc, h.label, h.snip))
+        return out
+    return None
+
+
+def verdict(command, tool='Bash'):
+    out = decide(command, tool)
+    return 'allow' if out is None else 'deny' if out.get('permissionDecision') == 'deny' else 'warn'
+
+
+# ---------------------------------------------------------------- self-test
+
+CASES = [
+    # (expect, command)
+    ('deny', "pkill -f worker.py"),
+    ('allow', "pkill -f '[w]orker.py'"),
+    ('deny', "pkill -f '[w]orker.py'; echo 'stopped worker.py'"),
+    ('deny', "pkill -f '[w]orker.py' # restart worker.py next"),
+    ('allow', "pkill -A -f worker.py"),
+    ('allow', "pkill --ignore-ancestors -f worker.py"),
+    ('allow', "pkill -P 1234 -f worker.py"),
+    ('allow', "pkill worker"),
+    ('allow', "pkill -xf 'python app.py'"),
+    ('allow', 'pkill -f "$PATTERN"'),
+    ('deny', 'PATTERN=worker.py; pkill -f "$PATTERN"'),
+    ('allow', "pkill -9 -f '[m]yserver'"),
+    ('deny', "pkill -9 -f myserver"),
+    ('deny', "sudo pkill -f myserver"),
+    ('deny', 'pkill -f "node .*server.js"'),
+    ('allow', "pkill -f 'worker\\.py'"),
+    ('allow', "pkill -f \"git-upload-pack 'org/repo.git'\""),     # the wrapper writes ' as '"'"'
+    ('deny', "pkill -f claude"),                                  # the wrapper sources ~/.claude/...
+    ('deny', "kill $(pgrep -f myserver)"),
+    ('deny', 'kill -9 "$(pgrep -f myserver)"'),
+    ('deny', "kill `pgrep -f myserver`"),
+    ('allow', "kill $(pgrep myserver)"),
+    ('deny', "pkill -x bash"),                                    # by name: the shell itself
+    ('deny', "pkill claude"),                                     # by name: Claude Code itself
+    ('warn', "pgrep -cx zsh"),
+    ('allow', "pgrep -x node"),
+    ('allow', 'pgrep -f "^bash .*watch.sh" >/dev/null && echo alive'),   # the wrapper starts /bin/...
+    ('warn', "bash -c 'pgrep -f \"^bash .*watch.sh\" >/dev/null && echo alive'"),   # bash -c ... does
+    ('allow', "kill $(pgrep -f '[m]yserver')"),
+    ('warn', "kill -0 $(pgrep -f myserver)"),
+    ('warn', "cat /proc/$(pgrep -f 'vite --port' | head -1)/environ | tr '\\0' '\\n' | grep ^VITE"),
+    ('deny', "for p in $(pgrep -f myserver); do kill $p; done"),
+    ('deny', "pids=$(pgrep -f myserver); kill $pids"),
+    ('deny', "pids=$(pgrep -f myserver)\n[ -n \"$pids\" ] && kill -TERM ${pids}"),
+    ('warn', "pids=$(pgrep -f myserver); echo $pids"),
+    ('allow', 'for p in $(pgrep -f worker.py); do [ "$p" != "$$" ] && kill "$p"; done'),
+    ('allow', 'for p in $(pgrep -f worker.py | grep -vw $$); do kill -9 "$p"; done'),
+    ('allow', 'for p in $(pgrep -f "watch.sh org/repo 299"); do ps -p "$p" -o args= | grep -q "^bash /home" && kill "$p"; done'),
+    ('deny', 'for p in $(pgrep -f "codex exec -s read-only"); do ps -o args= -p $p | grep -q fix-report && kill $p; done'),
+    ('deny', "pgrep -f myserver | xargs -r kill"),
+    ('deny', "pgrep -f myserver | xargs kill -9"),
+    ('allow', "pgrep -f '[m]yserver' | xargs -r kill"),
+    ('allow', "pgrep -fa '[m]yserver' | grep -v bash | awk '{print $1}' | xargs -r kill"),
+    ('deny', "pgrep -f myserver | while read p; do kill $p; done"),
+    ('warn', 'pgrep -af "verify:p0" | while read p rest; do echo "$p $(readlink /proc/$p/cwd)"; done; kill 4242'),
+    ('allow', "pgrep -f myserver"),
+    ('allow', "pgrep -af myserver; kill 4242"),
+    ('warn', "pgrep -fc jest"),
+    ('warn', "echo running: $(pgrep -fc myserver)"),
+    ('warn', "if pgrep -f myserver >/dev/null; then echo up; fi"),
+    ('warn', "pgrep -f myserver >/dev/null && echo up || echo down"),
+    ('warn', 'pgrep -af "codex exec" | grep -v "zsh -c\\|snapshot" | grep -o "codex exec" | head -1 && echo ALIVE'),
+    ('deny', "until ! pgrep -f vitest >/dev/null; do sleep 5; done; echo free"),
+    ('deny', 'while kill -0 $(pgrep -f "eslint . --fix" | head -1) 2>/dev/null; do sleep 3; done'),
+    ('allow', "until ! pgrep -f '[v]itest' >/dev/null; do sleep 5; done"),
+    ('allow', "ps aux | grep myserver"),
+    ('warn', "ps aux | grep -c myserver"),
+    ('allow', 'ps aux | grep -c "[m]yserver"'),
+    ('allow', "ps aux | grep myserver | grep -v grep | awk '{print $2}' | xargs kill"),
+    ('allow', "ps -ef | grep -v grep | grep myserver | awk '{print $2}' | xargs kill"),
+    ('deny', "ps aux | grep myserver | awk '{print $2}' | xargs kill -9"),
+    ('allow', "ps aux | grep '[m]yserver' | awk '{print $2}' | xargs kill"),
+    ('deny', "ps aux | grep -E 'myserver|other' | awk '{print $2}' | xargs kill"),
+    ('allow', "ps -eo pid,args | awk '/myserve[r]/ {print $1}' | xargs kill"),
+    ('deny', "ps -eo pid,args | awk '/myserver/ {print $1}' | xargs kill"),
+    ('allow', "ps -eo pid,args | awk '/myserver/ && !/awk/ {print $1}' | xargs kill"),
+    ('allow', "ps -e | grep myserver | awk '{print $1}' | xargs kill"),           # comm only
+    ('allow', "ps -p $p -o args= | grep -q vite && kill $p"),
+    ('allow', "ps -C python3 -o pid=,args= | grep train | awk '{print $1}' | xargs kill"),
+    ('deny', "kill $(ps aux | grep myserver | awk '{print $2}')"),
+    ('allow', "kill $(ps aux | grep '[m]yserver' | awk '{print $2}')"),
+    ('warn', "n=$(ps aux | grep -c myserver); echo $n"),
+    ('allow', "ssh host 'pkill -f [m]yserver'"),
+    ('allow', "ssh host 'pkill -f myserver'"),                    # the remote shell execs pkill
+    ('allow', 'ssh host "pkill -f myserver"'),
+    ('deny', "ssh host 'pkill -f myserver 2>/dev/null'"),         # a redirect keeps the shell
+    ('deny', "ssh host 'pkill -f myserver; sleep 1; echo done'"),
+    ('deny', 'ssh -i ~/.ssh/key -p 2222 user@host "sudo pkill -f myserver"'),     # sudo stays as parent
+    ('deny', 'B=run_vllm; ssh host "pkill -f \'${B}\'; sleep 3"'),
+    ('warn', "ssh host 'nohup bash run_box3.sh > out.log 2>&1 & sleep 3; echo \"alive: $(pgrep -fc \"[r]un_box3\")\"'"),
+    ('deny', "docker exec app sh -c 'pkill -f myserver; sleep 1'"),
+    ('allow', "kubectl exec pod -- pkill -f myserver"),
+    ('deny', "kubectl exec -n ns pod -- sh -c 'pkill -f myserver; echo done'"),
+    ('deny', "bash -c 'pkill -f myserver; echo done'"),
+    ('deny', "nohup sh -c 'sleep 5; pkill -f myserver' >/dev/null 2>&1 &"),
+    ('deny', 'timeout 10 bash -lc "pkill -f myserver; true"'),
+    ('deny', 'eval "pkill -f myserver"'),
+    ('allow', "git commit -m 'stop using pkill -f myserver'"),
+    ('allow', 'echo "pkill -f myserver" >> notes.md'),
+    ('deny', "bash <<'EOF'\npkill -f myserver\necho done\nEOF"),
+    ('allow', "ssh host bash -s <<'EOF'\npkill -f myserver\necho done\nEOF"),
+    ('allow', "python3 - <<'EOF'\nprint(\"don't pkill -f myserver\")\nEOF"),
+    ('allow', "pkill -f myserver # self-match-ok"),
+    # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
+    ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
+    ('deny', 'pkill -f "until ! pgrep" ; true'),
+    ('deny', 'pgrep -f "http.server 4335" | xargs -r kill; pgrep -af "4335" | grep -v pgrep | head -3; echo done'),
+    ('deny', "pgrep -f 'catchup.sh 900' | while read p; do kill \"$p\" 2>/dev/null; done; sleep 3; "
+             "echo \"old loop: $(pgrep -f 'catchup.sh 900' | wc -l) remaining\""),
+    ('deny', 'sleep 2; P=$(pgrep -f "watch.sh org/repo 299 --wait" | head -1); if [ -n "$P" ]; then kill -9 "$P"; fi'),
+    ('deny', "timeout 100 ssh mac-host 'pkill -f idb_companion; pkill -f \"idb.*daemon\"; sleep 1'"),
+    ('allow', "for p in $(pgrep -f 'tmux list.panes -a -F' 2>/dev/null); do [ \"$p\" != \"$$\" ] && kill \"$p\" 2>/dev/null; done"),
+    ('allow', "pkill -TERM -P 1000001; kill -9 1000001; sleep 1; ps -p 1000001 -o pid= || echo gone"),
+    ('allow', "ssh host 'docker exec -i app-1 pkill -f bf.py; sleep 2; docker top app-1 -o pid,cmd'"),
+    ('allow', "kill 1000001 2>/dev/null; sleep 2; pkill -f \"git-upload-pack 'org/repo.git'\" 2>/dev/null; echo killed"),
+    ('warn', "ps -eo pid,args | grep -F 'while :; do :; done' | grep -v grep | awk '{print $1}' | xargs -r kill; "
+             "sleep 1; ps -eo args | grep -cF 'while :; do :; done'"),
+    ('deny', 'O=/tmp/task.output; while pgrep -f "codex exec -s read-only" >/dev/null; do sleep 10; done; tail -80 $O'),
+    ('allow', 'ps -eo pid,etime,args | grep -E "claude .*(-p|--print)" | grep -v grep | wc -l'),
+    # today's three commands: killed itself twice, then a safe check
+    ('deny', "ssh -o BatchMode=yes root@hypervisor 'qm guest exec 101 --timeout 90 -- sh -c \"\n"
+             "p=2322150\n"
+             "if ! tr \\\"\\\\0\\\" \\\" \\\" < /proc/\\$p/cmdline 2>/dev/null | grep -q worker.py; then echo gone; exit 1; fi\n"
+             "kids=\\$(pgrep -P \\$p | tr \\\"\\\\n\\\" \\\" \\\"); echo killing \\$p and: \\$kids\n"
+             "kill -TERM \\$kids \\$p\n"
+             "for i in 1 2 3 4 5; do sleep 2; left=\\$(pgrep -f scripts/worker.py | tr \\\"\\\\n\\\" \\\" \\\"); "
+             "[ -z \\\"\\$left\\\" ] && break; done\n"
+             "if [ -n \\\"\\$left\\\" ]; then echo still alive: \\$left; kill -KILL \\$left; sleep 3; fi\n"
+             "echo remaining: \\$(pgrep -f scripts/worker.py | wc -l)\n\"'"),
+    ('deny', "ssh -o BatchMode=yes root@hypervisor 'qm guest exec 101 --timeout 90 -- sh -c \"\n"
+             "p=2454803\n"
+             "args=\\$(tr \\\"\\\\0\\\" \\\" \\\" < /proc/\\$p/cmdline 2>/dev/null); echo parent: \\$args\n"
+             "case \\\"\\$args\\\" in *worker.py*) ;; *) echo not the worker, abort; exit 1;; esac\n"
+             "kill -TERM \\$(pgrep -P \\$p) \\$p\n"
+             "sleep 4\n"
+             "left=\\$(ps -eo pid=,args= | grep [w]orker.py | awk \\\"{print \\\\\\$1}\\\" | tr \\\"\\\\n\\\" \\\" \\\"); "
+             "[ -n \\\"\\$left\\\" ] && { echo KILL \\$left; kill -KILL \\$left; sleep 2; }\n"
+             "echo remaining: \\$(ps -eo args | grep -c [w]orker.py)\n\"'"),
+    ('allow', "ssh root@hypervisor 'qm guest exec 101 --timeout 60 -- sh -c \"echo procs: \\$(ps -eo args | grep -c "
+              "\\\"worker.p[y]\\\"); free -m | head -3\"'"),
+]
+
+
+def self_test():
+    import subprocess
+    rc = 0
+    for want, cmd in CASES:
+        got = verdict(cmd)
+        if got == want:
+            print('ok   %-5s %s' % (want, short(cmd, 90)))
+        else:
+            rc = 1
+            print('FAIL want %s got %s: %s' % (want, got, short(cmd, 90)))
+    # hook mode end to end: JSON in, decision JSON out, exit 0, silence when allowed
+    for cmd, want in (("pkill -f myserver", 'deny'), ("ls -la", None), ("echo $(pgrep -fc x)", 'warn')):
+        p = subprocess.run([sys.executable, '-I', __file__], capture_output=True, text=True,
+                           input=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': cmd}}))
+        out = json.loads(p.stdout)['hookSpecificOutput'] if p.stdout.strip() else None
+        got = None if out is None else out.get('permissionDecision') or ('warn' if out.get('additionalContext') else '?')
+        if p.returncode == 0 and got == want:
+            print('ok   hook  %s -> %s' % (cmd, want))
+        else:
+            rc = 1
+            print('FAIL hook  %s: rc=%s out=%r err=%r' % (cmd, p.returncode, p.stdout, p.stderr))
+    p = subprocess.run([sys.executable, '-I', __file__], capture_output=True, text=True, input='not json')
+    if p.returncode or p.stdout.strip():
+        rc = 1
+        print('FAIL hook  bad input must pass silently: rc=%s out=%r' % (p.returncode, p.stdout))
+    else:
+        print('ok   hook  bad input passes silently')
+    print('self-test', 'FAILED' if rc else 'passed')
+    return rc
+
+
+def main():
+    if sys.argv[1:] == ['--self-test']:
+        sys.exit(self_test())
+    if sys.argv[1:2] == ['--check']:
+        cmd = ' '.join(sys.argv[2:]) if len(sys.argv) > 2 else sys.stdin.read()
+        out = decide(cmd)
+        print(json.dumps(out, indent=2, ensure_ascii=False) if out else 'allow')
+        return
+    try:
+        data = json.load(sys.stdin)
+        cmd = (data.get('tool_input') or {}).get('command')
+        out = decide(cmd, data.get('tool_name') or 'Bash') if isinstance(cmd, str) else None
+    except Exception:                                    # never block on our own failure
+        return
+    if out:
+        print(json.dumps({'hookSpecificOutput': out}))
+
+
+if __name__ == '__main__':
+    main()
