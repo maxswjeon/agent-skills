@@ -791,10 +791,11 @@ def to_py(pat, dialect):
 
 class Filter:
     def __init__(self, pats, dialect, icase=False, invert=False, word=False, line=False, dotall=False):
-        parts = []
+        parts, self.anchored = [], bool(line)
         for p in pats:
             p = unlit(p)
             q = to_py(p, dialect)
+            self.anchored = self.anchored or q.startswith('^') or '|^' in q
             try:
                 re.compile(q)
             except re.error:
@@ -809,6 +810,8 @@ class Filter:
         self.invert = invert
 
     def keeps(self, text):
+        if self.anchored and getattr(text, 'lead_unknown', False):
+            return True                                  # ^deploy against an unknown USER column: unknown
         hits = {bool(self.rx.search(x)) for x in getattr(text, 'lines', [text])}
         return True if len(hits) > 1 else hits.pop() != self.invert   # unknown keeps the line
 
@@ -1188,6 +1191,7 @@ class Row:
     trusted only when every version gives the same answer; otherwise the line is kept."""
     def __init__(self, fields, text, num=()):
         self.fields = fields
+        self.lead_unknown = bool(fields) and fields[0] is None and 0 not in num   # e.g. USER first
         if fields is None:
             self.lines = [text]
         else:
@@ -1238,7 +1242,11 @@ def awk_atom(text, custom_fs=False):
         if custom_fs and field != '0':
             return None                                  # $N under -F: columns we do not split the same way
 
+        anchored = m.group(4).startswith('^') or '|^' in m.group(4)
+
         def test(row):
+            if field == '0' and anchored and getattr(row, 'lead_unknown', False):
+                return None
             if field == '0':
                 rs = {(rx.search(x) is not None) != neg for x in getattr(row, 'lines', [row])}
                 return rs.pop() if len(rs) == 1 else None
@@ -1857,6 +1865,11 @@ def pls_kill_args(pls, binding=None):
     return False
 
 
+def reads_input(c, idx):
+    """True when a pipeline stage's command takes its arguments from its input: xargs, parallel."""
+    return idx is not None and any(cmd_name(w) in ('xargs', 'parallel') for w in c.words[:idx])
+
+
 def xargs_kills(words):
     """True when an xargs stage passes its input to a kill: xargs kill, or a sh -c script whose
     kill names the replacement string (-I R, -i, --replace) or "$@", "$1", "$*"."""
@@ -1959,7 +1972,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
     for c in stages:
         i2, n2, _ = resolve(c.words)
         a2 = c.words[i2 + 1:] if n2 else []
-        if n2 and is_killer(n2, a2):
+        if n2 and is_killer(n2, a2) and reads_input(c, i2):   # kill alone ignores its input
             how = how or 'pipe-kill'
         elif n2 == 'read':
             v = read_var(a2)
@@ -2062,6 +2075,31 @@ def subst_env(pls, env):
     return out
 
 
+def bind_positional(pls, args):
+    """A copy of a function body with $1..$9 (and "$@", $* for one argument) put in where the
+    call passed a literal; an argument the shell still expands stays unknown."""
+    known = {str(k): a for k, a in enumerate(args[:9], 1) if not re.search(r'\$|`', a)}
+    if len(args) == 1 and '1' in known:
+        known['@'] = known['*'] = known['1']
+    if not known:
+        return pls
+
+    def sub(wd):
+        return re.sub(r'\$(?:\{([1-9@*])\}|([1-9@*]))', lambda m: known.get(m.group(1) or m.group(2), m.group(0)), wd)
+    out = Parsed()
+    for pl in pls:
+        np = Pipeline()
+        np.sep = pl.sep
+        for c in pl:
+            nc = Cmd()
+            nc.__dict__.update(c.__dict__)
+            nc.words, nc.redirs = [sub(x) for x in c.words], [sub(x) for x in c.redirs]
+            np.append(nc)
+        out.append(np)
+    out.fbodies = getattr(pls, 'fbodies', [])
+    return out
+
+
 def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, subshell=False, funcs=None):
     funcs = dict(funcs) if funcs is not None else {}     # the functions defined so far, in order
     fbodies = getattr(pipelines, 'fbodies', [])
@@ -2135,8 +2173,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             prefix = {m.group(1) for m in (ASSIGN.match(w) for w in cmd.words[:idx]) if m}   # VAR=x cmd
             if name == 'export' or (name in DECLARERS and any(a[:1] == '-' and 'x' in a for a in args)):
                 ctx.exported |= {m.group(1) for m in (re.match(r'([A-Za-z_]\w*)(=|$)', a) for a in args if a[:1] != '-') if m}
-            if cmd.words[idx] in funcs and depth < 12:   # a function runs its body here, in this shell
-                body = funcs[cmd.words[idx]]
+            if shadowed(cmd, idx, funcs) and depth < 12:   # a function runs its body here, in this shell
+                body = bind_positional(funcs[cmd.words[idx]], cmd.words[idx + 1:])   # f worker.py: $1
                 for e in [dict(env or {}, **x) for x in literal_envs(body)] or [env]:
                     analyze_parsed(subst_env(body, e) if e else body, full, scan, depth + 1, sink, None, e, ctx,
                                    subshell, funcs)
@@ -2183,7 +2221,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
         for k, c in enumerate(pl):
             i2, n2, _ = resolve(c.words)
             a2 = c.words[i2 + 1:] if n2 else []
-            kills_input = (bool(n2 and is_killer(n2, a2)) and not shadowed(c, i2, funcs)) or bool(
+            kills_input = (bool(n2 and is_killer(n2, a2)) and reads_input(c, i2) and not shadowed(c, i2, funcs)) or bool(
                 c.words and cmd_name(c.words[0]) == 'xargs' and xargs_kills(c.words))
             mine = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.redirs)))   # xargs kill <<< "$pids"
             if kills_input and (refs or (mine and cmd_name(c.words[0]) == 'xargs')):
@@ -2616,6 +2654,13 @@ CASES = [
     ('allow', 'cleanup; cleanup() { pkill -f worker.py; }'),
     ('deny', "ps -eo pid=,args= | awk '/worker.py/ && !/bash\\b/ {print $1}' | xargs kill"),
     ('deny', "ps -eo args=,pid= | awk '/bash/ && $NF ~ /^[0-9]+$/ {print $NF}' | xargs kill"),
+    # review round 22 (PR #3)
+    ('deny', 'cleanup() { pkill -f "$1"; }; cleanup worker.py'),
+    ('allow', 'cleanup() { pkill -f "$1"; }; cleanup "[w]orker.py"'),
+    ('allow', 'pgrep -f worker.py | kill 1234'),
+    ('deny', "ps -eo user=,pid=,args= | grep '^deploy ' | grep worker.py | awk '{print $2}' | xargs kill"),
+    ('allow', "ps -eo pid=,args= | grep '^ *[0-9]* python3' | awk '{print $1}' | xargs kill"),
+    ('allow', "ps aux | grep '[m]yserver' | awk '{print $2}' | xargs kill"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
