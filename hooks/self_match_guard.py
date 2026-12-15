@@ -35,6 +35,8 @@ import shlex
 import sys
 
 OVERRIDE = 'self-match-ok'
+LIT = '\ue000'          # a $ quoted literal ('$p', \$): not an expansion, though shown as $
+SHELLVAL = '\ue001'     # in a program handed on (awk), a value the shell expands and we cannot know
 SELF_PID = '424242'                      # stands for $$ when testing grep -v ...$$...
 SHELL = 'the shell running it'
 # Claude Code's Bash tool runs `<shell> -c "source <snapshot> && eval '<command>' && pwd -P >| ..."`
@@ -107,6 +109,17 @@ POSIX_CLASSES = {
 
 # ---------------------------------------------------------------- shell lexer
 
+def unlit(s):
+    """Text as the next shell or program sees it: literal $ back to $."""
+    return s.replace(LIT, '$') if s else s
+
+
+def shell_text(w):
+    """A word as the program it is handed to reads it: a $x the shell expands becomes SHELLVAL,
+    a quoted-literal $ is a plain $."""
+    return unlit(re.sub(r'\$(\{[^}]*\}|[A-Za-z_]\w*|[0-9@*#?$!-])', SHELLVAL, w))
+
+
 def match_paren(text, k):
     """text[k] == '('. Return the index of the matching ')', skipping quoted parts."""
     depth, i, n = 0, k, len(text)
@@ -160,6 +173,8 @@ def body_substs(body):
                 j = match_paren(body, i + 1)
                 if not body.startswith('$((', i):
                     out.append(body[i + 2:j])
+                else:
+                    out += body_substs(body[i + 3:j - 1])
                 i = j + 1
             elif body[i] == '`':
                 j = match_backtick(body, i)
@@ -209,14 +224,14 @@ def lex(text, env=None):
         elif c == '\\':
             st['quoted'] = True
             if not text.startswith('\n', i + 1):
-                add(text[i + 1:i + 2])
+                add(text[i + 1:i + 2].replace('$', LIT))
             i += 2
         elif c == "'":
             st['quoted'] = True
             j = text.find("'", i + 1)
             if j < 0:
                 raise ValueError('unterminated quote')
-            add(text[i + 1:j])
+            add(text[i + 1:j].replace('$', LIT))
             i = j + 1
         elif c == '"':
             st['quoted'] = True
@@ -235,12 +250,14 @@ def lex(text, env=None):
                     i = x[1]
                 elif d == '\\' and i + 1 < n and text[i + 1] in '"\\$`\n':
                     if text[i + 1] != '\n':
-                        buf.append(text[i + 1])
+                        buf.append(LIT if text[i + 1] == '$' else text[i + 1])
                     i += 2
                 elif text.startswith('$(', i):
                     j = match_paren(text, i + 1)
                     if not text.startswith('$((', i):
                         st['subs'].append(text[i + 2:j])
+                    else:                                # $(( ... )): its $(...) still run
+                        st['subs'] += body_substs(text[i + 3:j - 1])
                     buf.append(text[i:j + 1])
                     i = j + 1
                 elif d == '`':
@@ -259,6 +276,8 @@ def lex(text, env=None):
             j = match_paren(text, i + 1)
             if not text.startswith('$((', i):
                 st['subs'].append(text[i + 2:j])
+            else:                                        # $(( ... )): its $(...) still run
+                st['subs'] += body_substs(text[i + 3:j - 1])
             add(text[i:j + 1])
             i = j + 1
         elif c == '`':
@@ -332,9 +351,9 @@ def split_env(c):
                 op, n = t[2:], 1
             if op is not None:
                 try:
-                    new = shlex.split(op)
+                    new = shlex.split(unlit(op))
                 except ValueError:
-                    new = op.split()
+                    new = unlit(op).split()
                 c.words = w[:j] + new + w[j + n:]
                 shift = len(new) - n
                 c.subs = [(k if k < j else j if k < j + n else k + shift, sub) for k, sub in c.subs]
@@ -589,6 +608,11 @@ def shell_c(name, args):
 
 
 def runs(name, args, argv):
+    """_runs, with each text as the shell it is handed to reads it."""
+    return [(unlit(t), m, unlit(line) if line else line) for t, m, line in _runs(name, args, argv)]
+
+
+def _runs(name, args, argv):
     """Shell text this command runs: [(text, mode, command line)]. mode is 'same' (this shell,
     eval), 'local' (a child shell on this machine) or 'remote' (another machine or container,
     where only the given command line is visible)."""
@@ -671,6 +695,7 @@ class Filter:
     def __init__(self, pats, dialect, icase=False, invert=False, word=False, line=False, dotall=False):
         parts = []
         for p in pats:
+            p = unlit(p)
             q = to_py(p, dialect)
             try:
                 re.compile(q)
@@ -829,6 +854,52 @@ def ps_row_of(fields, text):
             return ' '.join(out + text.split())
         out.append(SELF_PID if f == 'pid' else proc_name(text) if f in ('comm', 'ucomm', 'ucmd', 'fname', '%c') else 'X_')
     return ' '.join(out)
+
+
+PS_HEADERS = {'args': 'COMMAND', 'command': 'COMMAND', 'cmd': 'CMD', 'comm': 'COMMAND', 'ucomm': 'COMMAND',
+              'pid': 'PID', 'ppid': 'PPID', 'user': 'USER', 'uid': 'UID', 'etime': 'ELAPSED', 'time': 'TIME',
+              'tty': 'TT', 'stat': 'STAT', 'lstart': 'STARTED', 'pgid': 'PGID', 'sid': 'SID'}
+
+
+def ps_header(args):
+    """The header line ps prints for these options, or None when it prints none
+    (--no-headers, BSD h, or every column titled empty as in -o args=)."""
+    fmt, off = [], False
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a.startswith('--'):
+            nm, eq, val = a[2:].partition('=')
+            if nm in ('no-headers', 'no-heading'):
+                off = True
+            elif nm == 'format':
+                fmt.append(val if eq else args[j + 1] if j + 1 < len(args) else '')
+                j += 0 if eq else 1
+        elif a.startswith('-') and len(a) > 1:
+            body = a[1:]
+            for q, ch in enumerate(body):
+                if ch in 'pqCsgtGuUoOk':
+                    val = body[q + 1:]
+                    if not val:
+                        j += 1
+                        val = args[j] if j < len(args) else ''
+                    if ch in 'oO':
+                        fmt.append(val)
+                    break
+        elif not re.fullmatch(r'[\d,]+', a) and 'h' in a:
+            off = True                                   # BSD h: no header
+        j += 1
+    if off:
+        return None
+    if not fmt:
+        return 'PID TTY TIME CMD'
+    heads = []
+    for v in fmt:
+        for f in re.split(r'[,\s]+', v):
+            if f:
+                nm, eq, hd = f.partition('=')
+                heads.append(hd if eq else PS_HEADERS.get(nm.lower(), nm.upper()))
+    return ' '.join(h for h in heads if h) or None
 
 
 def ps_num(fields):
@@ -1002,7 +1073,7 @@ def awk_atom(text, custom_fs=False):
     m = AWK_RE_ATOM.match(text)
     if m:
         neg = bool(m.group(1)) != (m.group(3) == '!~')
-        if re.search(r'\$[{A-Za-z_]', m.group(4)):
+        if SHELLVAL in m.group(4):                       # the shell fills it in: known only at run time
             return None if neg else 'var'
         rx, field = Filter([m.group(4)], 'ere').rx, m.group(2) or '0'
         if custom_fs and field != '0':
@@ -1094,7 +1165,7 @@ def awk_prog(args):
     while j < len(args):
         a = args[j]
         if a == '--':
-            return args[j + 1] if j + 1 < len(args) else None
+            return shell_text(args[j + 1]) if j + 1 < len(args) else None
         if a in ('-F', '-v'):
             j += 2
             continue
@@ -1103,7 +1174,7 @@ def awk_prog(args):
         if a.startswith('-') and len(a) > 1:
             j += 1
             continue
-        return a
+        return shell_text(a)
     return None
 
 
@@ -1150,6 +1221,7 @@ def awk_filters(args):
         break
     if not prog:
         return None
+    prog = shell_text(prog)
     rules = awk_rules(prog)
     if not rules:
         return None
@@ -1277,6 +1349,11 @@ def subst_sink(cmd, wi, idx, name, lead, loopc=None):
     w = cmd.words
     if name and wi > idx and wi >= 0 and is_killer(name, w[idx + 1:]):
         return 'killcmd'                                 # a kill is a kill, in a loop condition too
+    if name in SHELLS and wi > idx >= 0:                 # sh -c 'kill "$@"' _ $(pgrep ...)
+        a = w[idx + 1:]
+        text = shell_c(name, a)
+        if text is not None and wi > idx + 1 + a.index(text) and script_kills_args(unlit(text)):
+            return 'killcmd'
     if loopc is not None:
         found = None
         if name == 'kill' and w[idx + 1:idx + 2] == ['-0']:
@@ -1334,6 +1411,7 @@ def guards_of(pl, self_text, sep):
             only, full, fields = ps_spec(pl[0].words[i0 + 1:])   # -e, -A, BSD ax widen it past $p
             if fields is None and not full:
                 fields = ['?', '?', '?', 'comm']        # ps -p PID: PID TTY TIME CMD (the name)
+        header = ps_header(pl[0].words[i0 + 1:]) if var and n0 == 'ps' else None
         if var and only and resolve(pl[-1].words)[1] in GREPS:   # the status is the last grep's
             fs_all = []
             for c in pl[1:]:
@@ -1344,8 +1422,8 @@ def guards_of(pl, self_text, sep):
                     fs_all += fs
                 if not (n2 and keeps_lines(n2, a2)):
                     break                                # later stages see rewritten lines
-            if fs_all:
-                out.append(('check', var, fs_all, fields))
+            if fs_all and not (header is not None and all(f.keeps(header) for f in fs_all)):
+                out.append(('check', var, fs_all, fields))  # a header that passes makes it always succeed
     return out
 
 
@@ -1372,6 +1450,20 @@ def snippet(f, text):
     return short(text[max(0, s - 30):e + 30], 90)
 
 
+def script_kills_args(text):
+    """True when a shell script passes its positional arguments ("$@", $*, $1 ...) to a kill."""
+    try:
+        pls = parse(text)
+    except (ValueError, IndexError):
+        return False
+    for p2 in pls:
+        for c2 in p2:
+            i2, n2, _ = resolve(c2.words)
+            if n2 and is_killer(n2, c2.words[i2 + 1:]) and re.search(r'\$(\{?[@*1-9])', ' '.join(c2.words)):
+                return True
+    return False
+
+
 def xargs_kills(words):
     """True when an xargs stage passes its input to a kill: xargs kill, or a sh -c script whose
     kill names the replacement string (-I R, -i, --replace) or "$@", "$1", "$*"."""
@@ -1396,7 +1488,7 @@ def xargs_kills(words):
     args = words[idx + 1:]
     if is_killer(name, args):
         return True
-    text = shell_c(name, args) if name in SHELLS else None
+    text = unlit(shell_c(name, args)) if name in SHELLS else None
     if not text:
         return False
     refs = [rs] if rs else ['$@', '${@}', '$1', '${1}', '$*', '${*}']
@@ -1504,7 +1596,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
     else:
         return
     label, text = next((c for c in cands if not is_peer(c[0])), cands[0])
-    hit = Hit(short(desc), label, snippet(first, text), how, cands, pipe, ctx)
+    hit = Hit(short(unlit(desc)), label, snippet(first, text), how, cands, pipe, ctx)
     scan.hits.append(hit)
     if cond:
         cond[0].hits.append(hit)
@@ -1614,7 +1706,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                     rw = remote.split() if remote else []
                     ri, rn, _ = resolve(rw)
                     if remote is None or (rn and stdin_shell(rn, rw[ri + 1:])):
-                        analyze(doc, ['bash -c ' + remote] if remote else [], scan, depth + 1, sink, None, env)
+                        analyze(doc, ['bash -c ' + unlit(remote)] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
                 lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc, ctx)
         if loopc is not None:
@@ -1919,6 +2011,18 @@ CASES = [
     ('allow', "function stop {\n  pkill -f worker.py\n}\necho defined"),
     ('deny', "function stop() { pkill -f worker.py; }\nstop"),
     ('deny', "ps -eo pid,args | grep -e 'worker.py\n[o]ther' | awk '{print $1}' | xargs kill"),
+    # review round 9 (PR #3)
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args | grep -qv bash && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args --no-headers | grep -qv bash && kill "$p"; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do [ '$p' != '$$' ] && kill "$p"; done"""),
+    ('deny', "pgrep -f worker.py | grep -Fv '$$' | xargs kill"),
+    ('allow', 'pgrep -f worker.py | grep -Fvx "$$" | xargs kill'),
+    ('deny', """bash -c 'kill "$@"' _ $(pgrep -f worker.py)"""),
+    ('deny', "sh -c 'kill $1' sh $(pgrep -f worker.py)"),
+    ('warn', """bash -c 'echo "$@"' _ $(pgrep -f worker.py)"""),
+    ('deny', "echo $(( $(pkill -f worker.py) + 1 ))"),
+    ('deny', 'echo "$(( $(pkill -f worker.py) + 1 ))"'),
+    ('deny', "cat <<EOF\n$(( $(pkill -f worker.py) + 1 ))\nEOF"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
