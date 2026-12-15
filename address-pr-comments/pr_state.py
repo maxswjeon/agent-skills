@@ -85,7 +85,7 @@ if HERE not in sys.path: sys.path.insert(0, HERE)
 import gh  # noqa: E402
 import gh_rl  # noqa: E402
 from gh_rl import (ascii_lower, epoch, iso_utc, jdump, lines, now, rl_kind, say, tostring,  # noqa: E402
-                   truthy, who)
+                   who)
 
 
 class Die(Exception):

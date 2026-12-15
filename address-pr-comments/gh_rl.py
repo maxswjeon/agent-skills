@@ -65,6 +65,10 @@ def who(login):
     return rtrimstr(ascii_lower(login), '[bot]')
 
 
+# "Fixed in <sha>" in a reply: the commit pr_ops resolves on and pr_report lists.
+FIXED_RE = re.compile(r'(?<![Nn]ot )[Ff]ixed in[^0-9a-f]{0,4}([0-9a-f]{6,40})')
+
+
 def truthy(v):
     """jq truthiness: only null and false are false."""
     return v is not None and v is not False

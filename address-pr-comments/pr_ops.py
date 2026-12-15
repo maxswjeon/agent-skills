@@ -38,13 +38,12 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path: sys.path.insert(0, HERE)
 import gh  # noqa: E402
 import gh_rl  # noqa: E402
-from gh_rl import (alt, ascii_lower, chomp, ghx, jdump, jsonl, lines, now, read_text, rl_kind,  # noqa: E402
-                   rl_status, rl_until, say, truthy, who)
+from gh_rl import (FIXED_RE, alt, ascii_lower, chomp, ghx, jdump, jsonl, now, read_text,  # noqa: E402
+                   rl_kind, rl_status, rl_until, say, truthy, who)
 
 STATE = os.path.join(HERE, 'pr_state.py')
 SUMMARY_H = '## Review loop summary'
 WAIVE_H = '## Known limitations (review waived)'
-FIXED_RE = re.compile(r'(?<![Nn]ot )[Ff]ixed in[^0-9a-f]{0,4}([0-9a-f]{6,40})')
 
 
 class Die(Exception):

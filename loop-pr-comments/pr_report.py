@@ -37,9 +37,7 @@ LIB = os.path.join(HERE, '..', 'address-pr-comments')
 if LIB not in sys.path: sys.path.insert(0, LIB)
 import gh  # noqa: E402
 import gh_rl  # noqa: E402
-from gh_rl import alt, ascii_lower, chomp, ghx, jdump, jsonl, lines, now, read_text, say, who  # noqa: E402
-
-FIXED_RE = re.compile(r'(?<![Nn]ot )[Ff]ixed in[^0-9a-f]{0,4}([0-9a-f]{6,40})')
+from gh_rl import FIXED_RE, alt, ascii_lower, chomp, ghx, jdump, jsonl, lines, now, read_text, say, who  # noqa: E402
 
 
 class Die(Exception):
