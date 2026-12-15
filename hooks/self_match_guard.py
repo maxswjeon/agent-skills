@@ -187,6 +187,41 @@ def body_substs(body):
     return out
 
 
+ANSI_C = {'n': '\n', 't': '\t', 'r': '\r', 'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f',
+          'v': '\v', '\\': '\\', "'": "'", '"': '"', '?': '?'}
+
+
+def ansi_c(body):
+    """The text of a $'...' body: backslash escapes decoded as bash does."""
+    out, i = [], 0
+    while i < len(body):
+        c = body[i]
+        if c != '\\' or i + 1 >= len(body):
+            out.append(c)
+            i += 1
+            continue
+        d = body[i + 1]
+        m = None
+        if d in ANSI_C:
+            out.append(ANSI_C[d])
+            i += 2
+        elif d in '01234567' and re.match(r'[0-7]{1,3}', body[i + 1:]):
+            m = re.match(r'[0-7]{1,3}', body[i + 1:])
+            out.append(chr(int(m.group(), 8)))
+            i += 1 + len(m.group())
+        elif d in 'xuU' and re.match(r'[0-9A-Fa-f]{1,%d}' % {'x': 2, 'u': 4, 'U': 8}[d], body[i + 2:]):
+            m = re.match(r'[0-9A-Fa-f]{1,%d}' % {'x': 2, 'u': 4, 'U': 8}[d], body[i + 2:])
+            out.append(chr(int(m.group(), 16)))
+            i += 2 + len(m.group())
+        elif d == 'c' and i + 2 < len(body):
+            out.append(chr(ord(body[i + 2]) & 0x1f))
+            i += 3
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
 def lex(text, env=None):
     """Split shell text into ('w', word, substitutions) and ('op', operator) tokens, plus the
     heredoc bodies in operator order. Quotes are removed and $NAME is replaced where env knows
@@ -269,6 +304,15 @@ def lex(text, env=None):
                     buf.append(d)
                     i += 1
             add(''.join(buf))
+        elif text.startswith("$'", i):                  # $'...': ANSI-C quoting, escapes decoded, no expansion
+            st['quoted'] = True
+            j = i + 2
+            while j < n and text[j] != "'":
+                j += 2 if text[j] == '\\' else 1
+            if j >= n:
+                raise ValueError('unterminated quote')
+            add(ansi_c(text[i + 2:j]).replace('$', LIT))
+            i = j + 1
         elif c == '$' and known(i):
             v, i = known(i)
             add(v)
@@ -747,7 +791,8 @@ def pids_miss_shell(val, parent=False):
 
 def pgrep_spec(args):
     s = {'full': False, 'exact': False, 'icase': False, 'noanc': False, 'restricted': False,
-         'count': False, 'list_full': False, 'list_name': False, 'signal': None, 'pattern': None}
+         'count': False, 'list_full': False, 'list_name': False, 'signal': None, 'pattern': None,
+         'delim': None}
     j = 0
     while j < len(args):
         a = args[j]
@@ -775,6 +820,8 @@ def pgrep_spec(args):
                 s['list_name'] = True
             elif nm == 'inverse':
                 return None
+            elif nm == 'delimiter':
+                s['delim'] = val if eq else args[j + 1] if j + 1 < len(args) else ''
             elif nm == 'pidfile':
                 s['restricted'] = True
             elif nm == 'parent':
@@ -807,6 +854,8 @@ def pgrep_spec(args):
                     return None
                 elif ch in PG_ARG_SHORT:
                     op = body[q + 1:] or (args[j + 1] if j + 1 < len(args) else '')
+                    if ch == 'd':
+                        s['delim'] = op
                     if ch == 'F' or (ch == 'P' and pids_miss_shell(op, parent=True)):
                         s['restricted'] = True           # a pidfile, or children of a PID that is not an ancestor
                     if q == len(body) - 1:
@@ -1733,6 +1782,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
             nm = proc_name if spec['full'] else (lambda t: t)
             view = lambda t: Row([None, nm(t)], nm(t), {0})
             selfrow = lambda t: SELF_PID + ' ' + nm(t)
+        if spec['delim'] not in (None, '\n'):           # pgrep -d,: every PID on one line
+            view = selfrow = None
         # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
     filtered, how, pipe, blind = False, None, False, False
     stages = [] if name == 'pkill' and is_killer(name, args) else pl[k + 1:]   # pkill signals by itself
@@ -2277,6 +2328,13 @@ CASES = [
     ('warn', "/bin/kill --signal 0 $(pgrep -f worker.py)"),
     ('warn', "kill -s 0 $(pgrep -f worker.py)"),
     ('deny', "kill --signal TERM $(pgrep -f worker.py)"),
+    # review round 14 (PR #3)
+    ('deny', "pgrep -d, -f worker.py | grep -vx \"$$\" | tr , '\\n' | xargs kill"),
+    ('allow', "pgrep -f worker.py | grep -vx \"$$\" | tr , '\\n' | xargs kill"),
+    ('deny', "pkill -f $'worker.py'"),
+    ('allow', "pkill -f $'[w]orker.py'"),
+    ('allow', "pkill -f $'worker\\x2epy'"),        # decodes to worker.py; the shell's line holds \x2e
+    ('deny', "pkill -f $'\\x77orker.py'; echo worker.py"),   # decoded, then matched by the plain name
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
