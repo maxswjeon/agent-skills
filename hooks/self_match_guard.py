@@ -715,6 +715,17 @@ class Filter:
         return True if len(hits) > 1 else hits.pop() != self.invert   # unknown keeps the line
 
 
+def pids_miss_shell(val, parent=False):
+    """True when a PID operand cannot select the shell running the command: literal PIDs, an xargs
+    {} or a variable holding some other PID. $$, $BASHPID and $PPID name the shell or its parent,
+    and a $(...) is unknown. For a parent selector (-P, --ppid) $$ is fine: the shell is not its own child."""
+    if re.search(r'\$\{?PPID\b|\$\(|`', val):
+        return False
+    if re.search(r'\$\$|\$\{\$\}|\$\{?BASHPID\b', val):
+        return parent
+    return True                                          # literal PIDs, {} from xargs, a variable from elsewhere
+
+
 def pgrep_spec(args):
     s = {'full': False, 'exact': False, 'icase': False, 'noanc': False, 'restricted': False,
          'count': False, 'list_full': False, 'list_name': False, 'signal': None, 'pattern': None}
@@ -745,8 +756,11 @@ def pgrep_spec(args):
                 s['list_name'] = True
             elif nm == 'inverse':
                 return None
-            elif nm in PG_RESTRICT_LONG:
+            elif nm == 'pidfile':
                 s['restricted'] = True
+            elif nm == 'parent':
+                op = val if eq else args[j + 1] if j + 1 < len(args) else ''
+                s['restricted'] = s['restricted'] or pids_miss_shell(op, parent=True)
             j += 2 if nm in PG_ARG_LONG and not eq else 1
             continue
         if a.startswith('-') and len(a) > 1:
@@ -773,8 +787,9 @@ def pgrep_spec(args):
                 elif ch == 'v':
                     return None
                 elif ch in PG_ARG_SHORT:
-                    if ch in 'PF':                       # children of a PID, a pidfile
-                        s['restricted'] = True
+                    op = body[q + 1:] or (args[j + 1] if j + 1 < len(args) else '')
+                    if ch == 'F' or (ch == 'P' and pids_miss_shell(op, parent=True)):
+                        s['restricted'] = True           # a pidfile, or children of a PID that is not an ancestor
                     if q == len(body) - 1:
                         j += 1
                     break
@@ -787,9 +802,23 @@ def pgrep_spec(args):
 
 
 def ps_spec(args):
-    """(selects given processes only, prints full command lines, awk's columns or None) for ps."""
-    selected = full = unix_f = unix_F = bsd = bsd_u = every = False
-    fmt = []
+    """(selects only processes that cannot be the shell, prints full command lines, awk's columns
+    or None, the -C names or None) for ps. -p/--pid/-q/--ppid with operands that cannot name
+    the shell select safely; $$, $PPID, $(...), -s/-g/-t and -e, -A, BSD ax may take it in."""
+    selected = full = unix_f = unix_F = bsd = bsd_u = every = unsafe = False
+    fmt, names = [], set()
+
+    def select(ch, val):
+        nonlocal selected, unsafe
+        if ch in ('p', 'q', 'pid', 'quick-pid', 'ppid'):
+            if pids_miss_shell(val, parent=ch == 'ppid'):
+                selected = True
+            else:
+                unsafe = True
+        elif ch in ('C',):
+            names.update(x for x in val.split(',') if x)
+        else:                                            # -s, -g, -t, --sid, --tty, --pgrp: may be the shell's own
+            unsafe = True
     j = 0
     while j < len(args):
         a = args[j]
@@ -799,7 +828,7 @@ def ps_spec(args):
                 j += 1
                 val = args[j] if j < len(args) else ''
             if nm in PS_SELECT_LONG:
-                selected = True
+                select(nm, val)
             elif nm == 'deselect':
                 every = True
             elif nm == 'format':
@@ -811,8 +840,6 @@ def ps_spec(args):
                     full = unix_f = True
                 if ch == 'F':
                     full = unix_F = True
-                if ch in 'pqCsgt':
-                    selected = True
                 if ch in 'eAadN':                        # every process, or the inverse of a selection
                     every = True
                 if ch in 'pqCsgtGuUoOk':
@@ -820,6 +847,8 @@ def ps_spec(args):
                     if not val:
                         j += 1
                         val = args[j] if j < len(args) else ''
+                    if ch in 'pqCsgt':
+                        select(ch, val)
                     if ch in 'oO':
                         fmt.append(val)
                     break
@@ -843,7 +872,8 @@ def ps_spec(args):
         fields = ['?'] * 7 + ['args']                    # UID PID PPID C STIME TTY TIME CMD
     elif bsd:
         fields = ['?'] * 4 + ['args']                    # PID TTY STAT TIME COMMAND
-    return selected and not every, full, fields
+    narrow = (selected or names) and not every and not unsafe
+    return narrow, full, fields, (names or None) if narrow else None
 
 
 def ps_row_of(fields, text):
@@ -1322,6 +1352,7 @@ class Scan:
     def __init__(self, text):
         self.text = text
         self.hits, self.killers = [], []
+        self.aliases = []                                # (shell, from var, to var): for p in $pids, a=$b
 
     def verdict(self, h):
         if h.how == 'loop':
@@ -1330,16 +1361,22 @@ class Scan:
             return 'deny' if any(not is_peer(lab) for lab, _ in h.cands) else 'warn'
         if not h.how.startswith('var:'):
             return 'warn'
-        var = h.how[4:]
-        ref = re.compile(r'\$\{?%s\b' % re.escape(var))
-        kills = [k for k in self.killers if ref.search(k.text) and sees(k.ctx, h.ctx, var)]
+        names, grew = {h.how[4:]}, True                  # the variable, and those its PIDs are copied into
+        while grew:
+            grew = False
+            for c, src, dst in self.aliases:
+                if src in names and dst not in names and sees(c, h.ctx, src):
+                    names.add(dst)
+                    grew = True
+        kills = [k for k in self.killers
+                 if any(re.search(r'\$\{?%s\b' % re.escape(v), k.text) and sees(k.ctx, h.ctx, v) for v in names)]
         if not kills:
             return 'warn'
         for k in kills:
             cands = h.cands
             for g in k.guards:
                 kind, v, x = g[:3]
-                if v != var:
+                if v not in names:
                     continue
                 if kind == 'self' and not h.pipe:        # a piped loop runs in a subshell: $$ is not it
                     cands = [c for c in cands if c[1] != x]
@@ -1415,6 +1452,25 @@ def subst_sink(cmd, wi, idx, name, lead, loopc=None):
     return 'subst'
 
 
+INPUT_STAGES = {'grep', 'egrep', 'fgrep', 'awk', 'gawk', 'mawk', 'nawk', 'sed', 'cut', 'tr', 'head',
+                'tail', 'sort', 'uniq', 'cat', 'tee', 'rev'}
+
+
+def depends_on_input(words):
+    """True for a pipeline stage that prints only what its input leads to (no output of its own,
+    as printf, echo, wc, cat FILE or an awk BEGIN/END rule have)."""
+    i, n, _ = resolve(words)
+    if n not in INPUT_STAGES:
+        return False
+    a = words[i + 1:]
+    if n == 'cat':
+        return not [x for x in a if not x.startswith('-')]
+    if n in ('awk', 'gawk', 'mawk', 'nawk'):
+        prog = awk_prog(a)
+        return bool(prog) and not any(r in ('BEGIN', 'END') for r, _ in awk_parse(prog))
+    return True
+
+
 def guards_of(pl, self_text, sep):
     """Guards pl sets up for the command an && (or || for an equality test) puts after it."""
     out = []
@@ -1450,7 +1506,7 @@ def guards_of(pl, self_text, sep):
                     break
         fields, only = None, True
         if var and n0 == 'ps':
-            only, full, fields = ps_spec(pl[0].words[i0 + 1:])   # -e, -A, BSD ax widen it past $p
+            only, full, fields, _ = ps_spec(pl[0].words[i0 + 1:])   # -e, -A, BSD ax widen it past $p
             if fields is None and not full:
                 fields = ['?', '?', '?', 'comm']        # ps -p PID: PID TTY TIME CMD (the name)
         header = ps_header(pl[0].words[i0 + 1:]) if var and n0 == 'ps' else None
@@ -1464,7 +1520,8 @@ def guards_of(pl, self_text, sep):
                     fs_all += fs
                 if not (n2 and keeps_lines(n2, a2)):
                     break                                # later stages see rewritten lines
-            if fs_all and not (header is not None and all(f.keeps(header) for f in fs_all)):
+            if (fs_all and all(depends_on_input(c.words) for c in pl[1:])
+                    and not (header is not None and all(f.keeps(header) for f in fs_all))):
                 out.append(('check', var, fs_all, fields))  # a header that passes makes it always succeed
     return out
 
@@ -1553,9 +1610,14 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
     count = False
     view = None                                          # what downstream filters see of a process
     if name == 'ps':
-        selected, full, fields = ps_spec(args)
-        if selected or not full:
+        narrow, full, fields, names = ps_spec(args)
+        if not full or (narrow and not names):          # no command lines, or only PIDs that are not the shell
             return
+        if names:                                        # ps -C NAME: only processes of that name
+            cands = [(lab, t) for lab, t in cands
+                     if (({'bash', 'zsh'} if t.startswith(WRAPPER_HEAD) else {proc_name(t)}) & names)]
+            if not cands:
+                return
         cands = [(lab, UNPRINTABLE.sub('?', t)) for lab, t in cands + peers]
         cands.append(('`ps` itself', ' '.join(pl[k].words)))
         first, desc = None, ' | '.join(' '.join(c.words) for c in pl[k:])
@@ -1715,6 +1777,13 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                 imm = subst_sink(cmd, wi, idx, name, lead, loopc)
                 sub_sink = 'killcmd' if 'killcmd' in (imm, sink) else imm if imm != 'subst' else sink or imm
                 analyze(sub, full, scan, depth + 1, sub_sink, None, env, ctx, True)
+            w = cmd.words                                # PIDs copied from one variable into another
+            if w[:1] == ['for'] and len(w) > 2 and w[2] == 'in':
+                scan.aliases += [(ctx, src, w[1]) for x in w[3:] for src in re.findall(r'\$\{?([A-Za-z_]\w*)', x)]
+            for x in (w if idx is None else w[:idx] if name not in DECLARERS else w[idx + 1:]):
+                m = ASSIGN.match(x)
+                if m:
+                    scan.aliases += [(ctx, src, m.group(1)) for src in re.findall(r'\$\{?([A-Za-z_]\w*)', x[m.end():])]
             if name is None:
                 continue
             args, argv = cmd.words[idx + 1:], cmd.words[idx:]
@@ -2077,6 +2146,17 @@ CASES = [
     ('deny', "export p=$(pgrep -f worker.py); bash -c 'kill $p'"),
     ('deny', "p=$(pgrep -f worker.py) bash -c 'kill $p'"),
     ('warn', "p=$(pgrep -f worker.py); bash -c 'kill $p'"),
+    # review round 11 (PR #3)
+    ('deny', "pkill -P $PPID -f worker.py"),
+    ('allow', "pkill -P $$ -f worker.py"),
+    ('deny', "ps -p $$ -o pid=,args= | grep worker.py | awk '{print $1}' | xargs kill"),
+    ('deny', "ps -C bash -o pid=,args= | grep worker.py | awk '{print $1}' | xargs kill"),
+    ('allow', "ps -C python3 -o pid=,args= | grep worker.py | awk '{print $1}' | xargs kill"),
+    ('allow', "tmux list-panes -F '#{pane_pid}' | xargs -I{} ps -o args= -p {} | grep -q -- '--agent-name pr-7'"),
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | printf ok | grep -q ok && kill "$p"; done"""),
+    ('deny', 'pids=$(pgrep -f worker.py); for p in $pids; do kill "$p"; done'),
+    ('warn', 'pids=$(pgrep -f worker.py); for p in $pids; do echo "$p"; done'),
+    ('deny', 'pids=$(pgrep -f worker.py); list="$pids"; kill $list'),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
