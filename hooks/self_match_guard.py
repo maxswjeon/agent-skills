@@ -373,6 +373,7 @@ class Cmd:
         self.quoted = []                                 # per word: did quoting keep it from splitting
         self.redirected = False
         self.sub = False                                 # inside ( ... ): a subshell
+        self.paren = 0                                   # how many ( ... ) it is inside
         self.stdin = False                               # input redirected: <, <<, <<<
 
 
@@ -465,6 +466,7 @@ def assemble(toks, docs):
         if st['cmd'] is None:
             st['cmd'] = Cmd()
             st['cmd'].sub = st['depth'] > 0
+            st['cmd'].paren = st['depth']
         return st['cmd']
 
     def close_cmd():
@@ -1483,6 +1485,7 @@ class Cond:
     def __init__(self, kw):
         self.kw, self.vals, self.ops, self.hits, self.cur = kw, [], [], [], None
         self.depth, self.opened, self.exits = 0, False, False   # the body: do ... done nesting, a way out
+        self.paren = 0                                   # the ( ... ) depth of the loop's own shell
 
     def settle(self):
         v = self.vals[0] if self.vals else None
@@ -1632,7 +1635,8 @@ def guards_of(pl, self_text, sep):
     if len(pl) == 1:                                     # [ "$p" != "$$" ] && ..., [ "$p" = "$$" ] || ...
         i, n, _ = resolve(pl[0].words)
         a = pl[0].words[i + 1:] if i is not None else []
-        if n in ('[', 'test', '[[') and not set(a) & {'-o', '||', '!', '(', ')'}:   # -a, && still imply it
+        bad = {'-o', '||', '!', '(', ')'} if sep == '&&' else {'-a', '&&', '!', '(', ')'}
+        if n in ('[', 'test', '[[') and not set(a) & bad:   # success of A -a B, failure of A -o B imply each part
             ops = ('!=', '-ne') if sep == '&&' else ('=', '==', '-eq')
             for j in range(len(a) - 2):
                 if a[j + 1] in ops:
@@ -1962,6 +1966,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             cond_if, chain, start = ('elif' if 'elif' in lead0 else 'if'), [], True
         elif set(lead0) & {'while', 'until'}:
             loopc, chain, start = Cond('while' if 'while' in lead0 else 'until'), [], True
+            loopc.paren = pl[0].paren
         if start:
             or_seen = False
         last = pl.sep not in ('&&', '||')                # pl ends its and-or list
@@ -1992,10 +1997,10 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                 for e in [dict(env or {}, **x) for x in literal_envs(body)] or [env]:
                     analyze_parsed(subst_env(body, e) if e else body, full, scan, depth + 1, sink, None, e, ctx,
                                    subshell, funcs)
-            if name in ('break', 'exit', 'return'):     # a way out of the loops around it
+            if name in ('break', 'exit', 'return') and len(pl) == 1 and pl.sep != '&':   # not in a pipeline or &
                 n = int(args[0]) if name == 'break' and args[:1] and args[0].isdigit() else 1
-                for c in bodies:
-                    if name != 'break' or n >= c.depth:
+                for c in bodies:                         # (exit) leaves only its subshell
+                    if cmd.paren == c.paren and (name != 'break' or n >= c.depth):
                         c.exits = True
             parents = [' '.join(cmd.words[j:]) for j in range(idx) if cmd_name(cmd.words[j]) in PARENT_WRAPPERS]
             if (any(cmd_name(cmd.words[j]) == 'exec' for j in range(idx)) and len(pl) == 1
@@ -2037,6 +2042,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             fs2 = filters(n2, a2) if n2 and refs else None
             if per_line and isinstance(fs2, tuple) and fs2[1].keeps(SELF_PID):   # grep -v $$, one PID a line
                 drop_self = True
+            if refs and not (n2 and keeps_lines(n2, a2)):
+                per_line = False                         # tr, sed, awk ... may merge or rewrite the rows
             named = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.words + c.redirs)))
             if named and not refs:
                 per_line = prints_per_line(c, n2, a2)
@@ -2411,6 +2418,13 @@ CASES = [
     ('deny', 'stop() { kill "$2"; }; stop 1234 "$(pgrep -f worker.py)"'),
     ('deny', 'cleanup() { PAT=worker.py; pkill -f "$PAT"; }; cleanup'),
     ('deny', "ps -eo pid=,args= | grep --color=always work | grep -v worker.py | awk '{print $1}' | xargs -r kill"),
+    # review round 16 (PR #3)
+    ('deny', """for p in $(pgrep -f worker.py); do [ "$p" = "$$" -a 1 = 2 ] || kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do [ "$p" = "$$" -o "$p" = 1 ] || kill "$p"; done"""),
+    ('deny', """pids=$(pgrep -f worker.py); printf '%s\\n' "$pids" | tr '\\n' ' ' | grep -vx "$$" | xargs -r kill"""),
+    ('deny', "while pgrep -f worker.py >/dev/null; do (exit 0); sleep 1; done"),
+    ('deny', "while pgrep -f worker.py >/dev/null; do echo x | exit; sleep 1; done"),
+    ('warn', "while pgrep -f worker.py >/dev/null; do [ -f stop ] && exit; sleep 1; done"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
