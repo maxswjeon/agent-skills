@@ -490,7 +490,7 @@ def assemble(toks, docs):
         if t[0] == 'fdef':                               # a function definition runs here
             close_pl(';')
             d = Cmd()
-            d.fdef = (t[1], t[2])
+            d.fdef, d.paren = (t[1], t[2]), st['depth']
             st['pl'].append(d)
             close_pl(';')
             continue
@@ -835,6 +835,9 @@ class Filter:
             p = unlit(p)
             q = to_py(p, dialect)
             self.anchored = self.anchored or q.startswith('^') or '|^' in q
+            m = re.match(r'\(\?([aiLmsux]+)\)', q)       # grep -P '(?i)x': global flags must become scoped
+            if m:
+                q = '(?%s:%s)' % (m.group(1), q[m.end():])
             try:
                 re.compile(q)
             except re.error:
@@ -845,10 +848,15 @@ class Filter:
             rx = r'(?<!\w)(?:%s)(?!\w)' % rx
         if line:
             rx = r'\A(?:%s)\Z' % rx
-        self.rx = re.compile(rx, (re.I if icase else 0) | (re.S if dotall else 0))
+        try:
+            self.rx = re.compile(rx, (re.I if icase else 0) | (re.S if dotall else 0))
+        except re.error:
+            self.rx = None                               # unreadable here: it clears nothing
         self.invert = invert
 
     def keeps(self, text):
+        if self.rx is None:
+            return True
         if self.anchored and getattr(text, 'lead_unknown', False):
             return True                                  # ^deploy against an unknown USER column: unknown
         hits = {bool(self.rx.search(x)) for x in getattr(text, 'lines', [text])}
@@ -1278,6 +1286,8 @@ def awk_atom(text, custom_fs=False):
         if re.search(r'\\[A-Za-z<>]', m.group(4)):
             return None                                  # awk escapes differ from Python's: \b is a backspace
         rx, field = Filter([m.group(4)], 'ere').rx, m.group(2) or '0'
+        if rx is None:
+            return None
         if custom_fs and field != '0':
             return None                                  # $N under -F: columns we do not split the same way
 
@@ -2144,6 +2154,21 @@ def subst_env(pls, env):
     return out
 
 
+def child_env(env, pre):
+    """The literal variables a child process sees: the caller's, with VAR=value prefixes (and env
+    VAR=value) put over them; a prefix value the shell still expands makes that variable unknown."""
+    e = dict(env or {})
+    for w in pre:
+        m = ASSIGN.match(w)
+        if m:
+            v = w[m.end():]
+            if re.search(r'\$|`', v):
+                e.pop(m.group(1), None)
+            else:
+                e[m.group(1)] = v
+    return e
+
+
 def bind_positional(pls, args):
     """A copy of a function body with $1..$9 (and "$@", $* for one argument) put in where the
     call passed a literal; an argument the shell still expands stays unknown."""
@@ -2184,9 +2209,20 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
     bodies = []                                          # loops whose body is being read, to the done
     loop_vars = []                                       # per open loop: the variable its `while read V` fills
     or_seen, prev = False, None                          # an || earlier in this and-or list
+    scoped = []                                          # (paren depth, name, the function it hid) per ( f() {..} )
     for pl in pipelines:
+        cur = pl[0].paren if pl else 0
+        while scoped and scoped[-1][0] > cur:            # leaving ( ... ): its functions go with it
+            _, nm, old = scoped.pop()
+            if old is None:
+                funcs.pop(nm, None)
+            else:
+                funcs[nm] = old
         if pl and pl[0].fdef:                            # name() { ...; } runs: it shadows from here on
-            funcs[pl[0].fdef[0]] = fbodies[pl[0].fdef[1]]
+            nm = pl[0].fdef[0]
+            if cur > 0:
+                scoped.append((cur, nm, funcs.get(nm)))
+            funcs[nm] = fbodies[pl[0].fdef[1]]
             continue
         w0 = pl[0].words[0] if pl and pl[0].words else ''
         if w0 == 'fi' and branch:
@@ -2274,10 +2310,12 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                 elif mode == 'same':                     # eval: this shell, its variables
                     analyze(inner, near, scan, depth + 1, sink, None, env, ctx, subshell)
                 else:                                    # a child shell: it sees what was exported
-                    analyze(inner, near, scan, depth + 1, sink, line, env, Ctx(ctx, ctx.passes() | prefix))
+                    analyze(inner, near, scan, depth + 1, sink, line, child_env(env, cmd.words[:idx]),
+                            Ctx(ctx, ctx.passes() | prefix))
             for doc in cmd.docs:
                 if stdin_shell(name, args):
-                    analyze(doc, near + [' '.join(argv)], scan, depth + 1, sink, None, env, Ctx(ctx, ctx.passes() | prefix))
+                    analyze(doc, near + [' '.join(argv)], scan, depth + 1, sink, None, child_env(env, cmd.words[:idx]),
+                            Ctx(ctx, ctx.passes() | prefix))
                 elif name in ('ssh', 'autossh'):
                     remote = ssh_remote(args)
                     rw = remote.split() if remote else []
@@ -2290,6 +2328,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
         for k, c in enumerate(pl):
             i2, n2, _ = resolve(c.words)
             a2 = c.words[i2 + 1:] if n2 else []
+            if refs and not reads_stdin(c, i2, n2, a2):
+                refs, drop_self, per_line = set(), False, False   # cat FILE, cmd < f: the printed PIDs stop
             kills_input = (bool(n2 and is_killer(n2, a2)) and reads_input(c, i2) and not shadowed(c, i2, funcs)) or bool(
                 c.words and cmd_name(c.words[0]) == 'xargs' and xargs_kills(c.words))
             mine = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.redirs)))   # xargs kill <<< "$pids"
@@ -2738,6 +2778,13 @@ CASES = [
     ('allow', "bash -n -c 'pkill -f worker.py'"),
     ('allow', "bash -n <<'EOF'\npkill -f worker.py\nEOF"),
     ('deny', "bash -c 'pkill -f worker.py; echo'"),
+    # review round 24 (PR #3)
+    ('deny', "(pkill() { :; }); pkill -f worker.py"),
+    ('allow', "(pkill() { :; }; pkill -f worker.py)"),
+    ('warn', """pids=$(pgrep -f worker.py); printf '%s\\n' "$pids" | cat /dev/null | xargs -r kill"""),   # stored, not killed
+    ('deny', "ps -eo pid=,args= | grep -P '(?i)worker.py' | awk '{print $1}' | xargs -r kill"),
+    ('deny', """PAT="^python worker.py$"; env PAT=worker.py bash -c 'pkill -f "$PAT"; :'"""),
+    ('deny', """PAT=worker.py bash -c 'pkill -f "$PAT"; :'"""),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
