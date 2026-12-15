@@ -371,6 +371,7 @@ class Cmd:
     def __init__(self):
         self.words, self.subs, self.docs, self.redirs = [], [], [], []   # subs: (word index or -1, text)
         self.quoted = []                                 # per word: did quoting keep it from splitting
+        self.fdef = None                                 # (name, k): a function definition, not a command
         self.redirected = False
         self.sub = False                                 # inside ( ... ): a subshell
         self.paren = 0                                   # how many ( ... ) it is inside
@@ -411,13 +412,14 @@ def split_env(c):
 
 
 class Parsed(list):
-    funcs = {}                                           # name -> Parsed body of each function defined
+    fbodies = []                                         # the Parsed body of each function definition, in order
 
 
 def cut_functions(toks):
     """Take `name() { ... }` and `function name [()] { ... }` out of the token stream: a body runs
-    only where the function is called. Returns the remaining tokens and {name: body tokens}."""
-    out, funcs, i = [], {}, 0
+    only where the function is called. Each definition leaves a ('fdef', name, k) marker where it
+    runs, k indexing the returned [(name, body tokens)]."""
+    out, defs, i = [], [], 0
     while i < len(toks):
         t = toks[i]
         name, j = None, None
@@ -442,19 +444,20 @@ def cut_functions(toks):
                         if depth == 0:
                             break
                     k += 1
-                funcs[name] = toks[j + 1:k]
+                defs.append((name, toks[j + 1:k]))
+                out.append(('fdef', name, len(defs) - 1))
                 i = k + 1
                 continue
         out.append(t)
         i += 1
-    return out, funcs
+    return out, defs
 
 
 def parse(text, env=None):
     toks, docs = lex(text, env)
-    toks, bodies = cut_functions(toks)
+    toks, defs = cut_functions(toks)
     out = assemble(toks, docs)
-    out.funcs = {name: assemble(body, docs) for name, body in bodies.items()}
+    out.fbodies = [assemble(body, docs) for _, body in defs]
     return out
 
 
@@ -484,6 +487,13 @@ def assemble(toks, docs):
         st['pl'] = Pipeline()
 
     for t in toks:
+        if t[0] == 'fdef':                               # a function definition runs here
+            close_pl(';')
+            d = Cmd()
+            d.fdef = (t[1], t[2])
+            st['pl'].append(d)
+            close_pl(';')
+            continue
         if t[0] == 'op':
             op = t[1]
             if op in ('|', '|&'):
@@ -972,9 +982,9 @@ def ps_spec(args):
 def ps_row_of(fields, text):
     """The ps row of the shell running text, its PID written as SELF_PID; unknown columns as X_."""
     out = []
-    for f in fields:
+    for k, f in enumerate(fields):
         if f in ('args', 'cmd', 'command', '%a'):
-            return ' '.join(out + text.split())
+            return ' '.join(out + text.split()) if k == len(fields) - 1 else None
         out.append(SELF_PID if f == 'pid' else proc_name(text) if f in ('comm', 'ucomm', 'ucmd', 'fname', '%c') else 'X_')
     return ' '.join(out)
 
@@ -1035,9 +1045,9 @@ def ps_fields(fields, text):
     if fields is None:
         return None
     out = []
-    for f in fields:
-        if f in ('args', 'cmd', 'command', '%a'):
-            return out + text.split()
+    for k, f in enumerate(fields):
+        if f in ('args', 'cmd', 'command', '%a'):     # not last: its width and what follows are unknown
+            return out + text.split() if k == len(fields) - 1 else None
         out.append(proc_name(text) if f in ('comm', 'ucomm', 'ucmd', 'fname', '%c') else None)
     return out
 
@@ -1222,6 +1232,8 @@ def awk_atom(text, custom_fs=False):
         neg = bool(m.group(1)) != (m.group(3) == '!~')
         if SHELLVAL in m.group(4):                       # the shell fills it in: known only at run time
             return None if neg else 'var'
+        if re.search(r'\\[A-Za-z<>]', m.group(4)):
+            return None                                  # awk escapes differ from Python's: \b is a backspace
         rx, field = Filter([m.group(4)], 'ere').rx, m.group(2) or '0'
         if custom_fs and field != '0':
             return None                                  # $N under -F: columns we do not split the same way
@@ -1536,7 +1548,7 @@ def shadowed(cmd, idx, funcs):
     """True when cmd calls a shell function (pkill() { ...; }; pkill ...), not the command of that
     name; `command` and `builtin` skip functions."""
     return (bool(funcs) and idx is not None and cmd.words[idx] in funcs
-            and not any(cmd_name(w) in ('command', 'builtin') for w in cmd.words[:idx]))
+            and not any(cmd_name(w) in WRAPPERS for w in cmd.words[:idx]))   # env, sudo, command ... run the file
 
 
 def subst_sink(cmd, wi, idx, name, lead, loopc=None, funcs=None):
@@ -1962,7 +1974,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
         if fs == 'unknown' and view is not None:
             return
         if isinstance(fs, tuple):                        # grep -v ...$$...: drops this shell if its row matches
-            if selfrow is not None and self_text is not None and fs[1].keeps(selfrow(self_text)):
+            row = selfrow(self_text) if selfrow is not None and self_text is not None else None
+            if row is not None and fs[1].keeps(row):
                 cands = [c2 for c2 in cands if c2[1] != self_text]
         elif isinstance(fs, list) and view is not None:
             filtered = True
@@ -2045,12 +2058,13 @@ def subst_env(pls, env):
             nc.words, nc.redirs = [sub(x) for x in c.words], [sub(x) for x in c.redirs]
             np.append(nc)
         out.append(np)
-    out.funcs = getattr(pls, 'funcs', {})
+    out.fbodies = getattr(pls, 'fbodies', [])
     return out
 
 
 def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, subshell=False, funcs=None):
-    funcs = funcs if funcs is not None else getattr(pipelines, 'funcs', {})
+    funcs = dict(funcs) if funcs is not None else {}     # the functions defined so far, in order
+    fbodies = getattr(pipelines, 'fbodies', [])
     single = (own is not None and len(pipelines) == 1 and len(pipelines[0]) == 1
               and not pipelines[0][0].redirected and pipelines[0].sep in (None, '\n')
               and proc_name(own) in EXEC_SHELLS and execs(pipelines[0][0]))
@@ -2064,6 +2078,9 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
     loop_vars = []                                       # per open loop: the variable its `while read V` fills
     or_seen, prev = False, None                          # an || earlier in this and-or list
     for pl in pipelines:
+        if pl and pl[0].fdef:                            # name() { ...; } runs: it shadows from here on
+            funcs[pl[0].fdef[0]] = fbodies[pl[0].fdef[1]]
+            continue
         w0 = pl[0].words[0] if pl and pl[0].words else ''
         if w0 == 'fi' and branch:
             branch.pop()
@@ -2592,6 +2609,13 @@ CASES = [
     ('deny', "pgrep -f worker.py | xargs -P 4 -I{} sh -c 'kill {}'"),
     ('deny', "pgrep -f worker.py | xargs -rP4 -I {} sh -c 'kill {}'"),
     ('warn', "pgrep -f worker.py | xargs -P 4 -I{} sh -c 'echo {}'"),
+    # review round 21 (PR #3)
+    ('deny', 'pkill() { echo dry-run; }; env pkill -f worker.py'),
+    ('deny', 'pkill() { echo dry-run; }; sudo pkill -f worker.py'),
+    ('deny', 'pkill -f worker.py; pkill() { echo dry-run; }'),
+    ('allow', 'cleanup; cleanup() { pkill -f worker.py; }'),
+    ('deny', "ps -eo pid=,args= | awk '/worker.py/ && !/bash\\b/ {print $1}' | xargs kill"),
+    ('deny', "ps -eo args=,pid= | awk '/bash/ && $NF ~ /^[0-9]+$/ {print $NF}' | xargs kill"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
