@@ -309,6 +309,34 @@ class Pipeline(list):
     sep = None                                           # the operator that ends it
 
 
+def split_env(c):
+    """env -S 'cmd args' (--split-string): the split words are the command, so put them in place."""
+    w = c.words
+    for i, x in enumerate(w):
+        if cmd_name(x) != 'env':
+            continue
+        j = i + 1
+        while j < len(w) and w[j].startswith('-') and w[j] != '--':
+            t, op = w[j], None
+            if t in ('-S', '--split-string') and j + 1 < len(w):
+                op, n = w[j + 1], 2
+            elif t.startswith('--split-string='):
+                op, n = t.split('=', 1)[1], 1
+            elif t.startswith('-S') and len(t) > 2:
+                op, n = t[2:], 1
+            if op is not None:
+                try:
+                    new = shlex.split(op)
+                except ValueError:
+                    new = op.split()
+                c.words = w[:j] + new + w[j + n:]
+                shift = len(new) - n
+                c.subs = [(k if k < j else j if k < j + n else k + shift, sub) for k, sub in c.subs]
+                return
+            j += 2 if t in ('-u', '-C', '--unset', '--chdir') else 1
+        return
+
+
 def parse(text, env=None):
     toks, docs = lex(text, env)
     out, st = [], {'pl': Pipeline(), 'cmd': None}
@@ -322,6 +350,7 @@ def parse(text, env=None):
     def close_cmd():
         c = st['cmd']
         if c is not None and (c.words or c.docs or c.subs):
+            split_env(c)
             st['pl'].append(c)
         st['cmd'] = None
 
@@ -1198,12 +1227,12 @@ def guards_of(pl, self_text, sep):
                 if m:
                     var = m.group(1)
                     break
-        if var:
-            fields = None
-            if n0 == 'ps':
-                _, full, fields = ps_spec(pl[0].words[i0 + 1:])
-                if fields is None and not full:
-                    fields = ['?', '?', '?', 'comm']    # ps -p PID: PID TTY TIME CMD (the name)
+        fields, only = None, True
+        if var and n0 == 'ps':
+            only, full, fields = ps_spec(pl[0].words[i0 + 1:])   # -e, -A, BSD ax widen it past $p
+            if fields is None and not full:
+                fields = ['?', '?', '?', 'comm']        # ps -p PID: PID TTY TIME CMD (the name)
+        if var and only and resolve(pl[-1].words)[1] in GREPS:   # the status is the last grep's
             fs_all = []
             for c in pl[1:]:
                 i2, n2, _ = resolve(c.words)
@@ -1241,6 +1270,46 @@ def snippet(f, text):
     return short(text[max(0, s - 30):e + 30], 90)
 
 
+def xargs_kills(words):
+    """True when an xargs stage passes its input to a kill: xargs kill, or a sh -c script whose
+    kill names the replacement string (-I R, -i, --replace) or "$@", "$1", "$*"."""
+    rs = None
+    for j, a in enumerate(words[1:], 1):
+        if a == '-I' and j + 1 < len(words):
+            rs = words[j + 1]
+        elif a.startswith('-I') and len(a) > 2:
+            rs = a[2:]
+        elif a in ('-i', '--replace'):
+            rs = '{}'
+        elif a.startswith('-i') and len(a) > 2:
+            rs = a[2:]
+        elif a.startswith('--replace='):
+            rs = a.split('=', 1)[1]
+        elif a.startswith('-'):
+            continue
+        break
+    idx, name, _ = resolve(words)
+    if name is None:
+        return False
+    args = words[idx + 1:]
+    if is_killer(name, args):
+        return True
+    text = shell_c(name, args) if name in SHELLS else None
+    if not text:
+        return False
+    refs = [rs] if rs else ['$@', '${@}', '$1', '${1}', '$*', '${*}']
+    try:
+        pls = parse(text)
+    except (ValueError, IndexError):
+        return False
+    for p2 in pls:
+        for c2 in p2:
+            i2, n2, _ = resolve(c2.words)
+            if n2 and is_killer(n2, c2.words[i2 + 1:]) and any(r in ' '.join(c2.words) for r in refs):
+                return True
+    return False
+
+
 def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
     cands = [(SHELL, t) for t in targets]
     peers = [('`%s` in the same pipeline' % short(' '.join(c.words), 40), ' '.join(c.words))
@@ -1273,7 +1342,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
             nm = proc_name if spec['full'] else (lambda t: t)
             view = lambda t: Row([None, nm(t)], nm(t))
         # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
-    filtered, how, pipe = False, None, False
+    filtered, how, pipe, blind = False, None, False, False
     stages = [] if name == 'pkill' and is_killer(name, args) else pl[k + 1:]   # pkill signals by itself
     for c in stages:
         i2, n2, _ = resolve(c.words)
@@ -1283,6 +1352,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
         elif n2 == 'read':
             v = read_var(a2)
             how, pipe = how or ('var:' + v if v else 'pipe'), True
+        elif c.words and cmd_name(c.words[0]) == 'xargs' and xargs_kills(c.words):
+            how = how or 'pipe-kill'
         elif c.words and cmd_name(c.words[0]) in ('xargs', 'parallel'):
             how = how or 'pipe'
         if n2 == 'wc' or (n2 in GREPS and grep_counts(a2)):
@@ -1297,6 +1368,8 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
             if first is None:
                 first = next((f for f in fs if not f.invert), None)
             cands = [(lab, t) for lab, t in cands if all(f.keeps(view(t)) for f in fs)]
+        if view is None and (isinstance(fs, list) or fs == 'unknown'):
+            blind = True                                 # a filter on output we cannot see (plain pgrep PIDs)
         if view is not None and not (n2 and keeps_lines(n2, a2)):
             view = None                                  # later stages see rewritten lines: they clear nothing
     if (name == 'ps' and not filtered) or not cands:
@@ -1311,7 +1384,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None):
     elif sink:
         how = sink
     elif loopc is not None:                              # a lookup in a loop condition
-        val = True if all(resolve(c2.words)[1] in GREPS for c2 in pl[k + 1:]) else None
+        val = True if not blind and all(resolve(c2.words)[1] in GREPS for c2 in pl[k + 1:]) else None
         how, cond = 'status', (loopc, None if val is None else val != ('!' in resolve(pl[0].words)[2]))
     elif pl.sep in ('&&', '||') or set(lead) & {'if', 'elif', '!'}:
         how = 'status'
@@ -1695,6 +1768,18 @@ CASES = [
     ('warn', "until ! pgrep -f worker.py >/dev/null; do sleep 1; [ -f stop ] && exit 1; done"),
     ('deny', "pkill -f worker.py | grep -v $$"),
     ('deny', "pkill -e -f worker.py | grep -v bash"),
+    # review round 6 (PR #3)
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | cat && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | grep -q . && kill "$p"; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | awk '/^python/' && kill "$p"; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -eo args= | grep -q '^python' && kill "$p"; done"""),
+    ('warn', "while pgrep -f worker.py | grep -q worker; do sleep 1; done"),
+    ('deny', "env -S 'pkill -f worker.py'"),
+    ('deny', "env --split-string='pkill -f worker.py'"),
+    ('deny', "env -u X -S 'pkill -f worker.py'"),
+    ('deny', "pgrep -f worker.py | xargs -I{} sh -c 'kill {}'"),
+    ('deny', """pgrep -f worker.py | xargs sh -c 'kill "$@"' _"""),
+    ('warn', "pgrep -f worker.py | xargs -I{} sh -c 'echo {}'"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
