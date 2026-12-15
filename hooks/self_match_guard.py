@@ -1660,6 +1660,43 @@ def prints_per_line(c, name, args):
     return False
 
 
+def only_pid_selector(args, var):
+    """True when ps selects exactly the process in $var: one -p/-q/--pid of that variable alone,
+    and no other selection (more -p, -C, -u, -g, -t, -e, BSD a/x, bare PIDs) that adds rows."""
+    picks, j = [], 0
+    while j < len(args):
+        a = args[j]
+        if a.startswith('--'):
+            nm, eq, val = a[2:].partition('=')
+            if not eq and nm in PS_ARG_LONG:
+                j += 1
+                val = args[j] if j < len(args) else ''
+            if nm in ('pid', 'quick-pid'):
+                picks.append(val)
+            elif nm in PS_SELECT_LONG or nm in ('user', 'User', 'group', 'Group', 'deselect'):
+                return False
+        elif a.startswith('-') and len(a) > 1:
+            body = a[1:]
+            for q, ch in enumerate(body):
+                if ch in 'eAadN':
+                    return False
+                if ch in 'pqCsgtGuUoOk':
+                    val = body[q + 1:]
+                    if not val:
+                        j += 1
+                        val = args[j] if j < len(args) else ''
+                    if ch in 'pq':
+                        picks.append(val)
+                    elif ch not in 'oOk':
+                        return False
+                    break
+        else:
+            return False                                 # BSD selection or bare PIDs
+        j += 1
+    m = VAR_WORD.match(picks[0]) if len(picks) == 1 else None
+    return bool(m and m.group(1) == var)
+
+
 def guards_of(pl, self_text, sep):
     """Guards pl sets up for the command an && (or || for an equality test) puts after it."""
     out = []
@@ -1696,7 +1733,8 @@ def guards_of(pl, self_text, sep):
                     break
         fields, only = None, True
         if var and n0 == 'ps':
-            only, full, fields, _ = ps_spec(pl[0].words[i0 + 1:])   # -e, -A, BSD ax widen it past $p
+            _, full, fields, _ = ps_spec(pl[0].words[i0 + 1:])
+            only = only_pid_selector(pl[0].words[i0 + 1:], var)   # -p 1234, -C, -u, -e ... add rows
             if fields is None and not full:
                 fields = ['?', '?', '?', 'comm']        # ps -p PID: PID TTY TIME CMD (the name)
         header = ps_header(pl[0].words[i0 + 1:]) if var and n0 == 'ps' else None
@@ -1765,6 +1803,17 @@ def script_kills_args(text, binding=None):
         return pls_kill_args(parse(text), binding)
     except (ValueError, IndexError):
         return False
+
+
+def arg_feeds(cmd, first, base, kills, ctx):
+    """(shell, var, None) for each $var passed as an argument (from word `first` on, the first
+    being $base) that lands in a positional parameter `kills(binding)` says is killed."""
+    out = []
+    for k in range(first, len(cmd.words)):
+        vs = re.findall(r'\$\{?([A-Za-z_]\w*)', cmd.words[k])
+        if vs and kills(arg_binding(cmd, first, k, base)):
+            out += [(ctx, v, None) for v in vs]
+    return out
 
 
 def arg_binding(cmd, first, wi, base):
@@ -2061,8 +2110,14 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                 for e in [dict(env or {}, **x) for x in literal_envs(body)] or [env]:
                     analyze_parsed(subst_env(body, e) if e else body, full, scan, depth + 1, sink, None, e, ctx,
                                    subshell, funcs)
-            if shadowed(cmd, idx, funcs):
+            if shadowed(cmd, idx, funcs):               # f $pids: stored PIDs into f's "$@"
+                body = funcs[cmd.words[idx]]
+                scan.feeds += arg_feeds(cmd, idx + 1, 1, lambda b, body=body: pls_kill_args(body, b), ctx)
                 continue                                 # the function ran, not the command of its name
+            sc = shell_c(name, args) if name in SHELLS else None
+            if sc is not None:                           # sh -c 'kill "$@"' _ $pids
+                ti = idx + 1 + args.index(sc)
+                scan.feeds += arg_feeds(cmd, ti + 1, 0, lambda b, sc=sc: script_kills_args(unlit(sc), b), ctx)
             if name in ('break', 'exit', 'return') and len(pl) == 1 and pl.sep != '&':   # not in a pipeline or &
                 n = int(args[0]) if name == 'break' and args[:1] and args[0].isdigit() else 1
                 for c in bodies:                         # (exit) leaves only its subshell
@@ -2511,6 +2566,14 @@ CASES = [
     ('allow', """pkill() { printf '%s\\n' "$@"; }; pkill -f worker.py"""),
     ('deny', """pkill() { printf '%s\\n' "$@"; }; command pkill -f worker.py"""),
     ('warn', 'kill() { echo "would kill $*"; }; kill $(pgrep -f worker.py)'),
+    # review round 19 (PR #3)
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -p 1234 -o args= | grep -q '^python3' && kill "$p"; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -C python3 -o args= | grep -q '^python3' && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do ps -o args= -p "$p" | grep -q '^python3' && kill "$p"; done"""),
+    ('deny', 'pids=$(pgrep -f worker.py); cleanup() { kill "$@"; }; cleanup $pids'),
+    ('warn', 'pids=$(pgrep -f worker.py); show() { echo "$@"; }; show $pids'),
+    ('warn', 'pids=$(pgrep -f worker.py); stop() { kill "$1"; }; stop 1234 "$pids"'),
+    ('deny', """pids=$(pgrep -f worker.py); bash -c 'kill "$@"' _ $pids"""),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
