@@ -49,6 +49,14 @@ SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'mksh', 'fish'}
 PWSH = {'pwsh', 'powershell'}
 C_RUNNERS = {'su', 'runuser', 'flock', 'script'}          # run the argument of -c / --command
 DECLARERS = {'export', 'local', 'readonly', 'declare', 'typeset'}
+# a shell running one of these stays alive: only an external command can replace it by exec
+SHELL_BUILTINS = {
+    'eval', 'source', '.', 'cd', 'export', 'read', 'test', '[', '[[', 'echo', 'printf', 'set',
+    'shift', 'trap', 'wait', 'local', 'declare', 'typeset', 'readonly', 'unset', 'alias', 'let',
+    'true', 'false', ':', 'type', 'hash', 'ulimit', 'umask', 'times', 'kill', 'for', 'case',
+    'select', 'function', 'exit', 'return', 'break', 'continue', 'getopts', 'jobs', 'fg', 'bg',
+    'disown', 'pushd', 'popd', 'dirs', 'shopt', 'enable', 'mapfile', 'readarray', 'history',
+}
 LEAD = {'!', '{', '}', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time'}
 # wrapper: (option letters that take an argument, positional arguments before the command)
 WRAPPERS = {
@@ -367,18 +375,32 @@ def is_killer(name, args):
     return name in KILLERS and not (name == 'kill' and args[:1] and args[0] in ('-0', '-l', '-L'))
 
 
-def literal_env(pipelines):
-    """NAME=value assignments with a literal value, so a later "$NAME" pattern can be read."""
-    env = {}
+def literal_envs(pipelines, cap=8):
+    """The ways to read "$NAME" patterns: one env per combination of the literal values each
+    variable is set to (a name set to A and later B is tried as both, since the parse has no
+    order). A name also set by for, read or a computed value stays unresolved. A `NAME=value cmd`
+    prefix sets only cmd's environment, after the shell expanded cmd's words: it resolves nothing."""
+    seen = collections.defaultdict(set)
     for pl in pipelines:
         for c in pl:
             idx, name, _ = resolve(c.words)
-            words = c.words if idx is None else c.words[idx + 1:] if name in DECLARERS else c.words[:idx]
+            if c.words[:1] == ['for'] and len(c.words) > 1:
+                seen[c.words[1]].add(None)
+            if name == 'read':
+                for a in c.words[idx + 1:]:
+                    if re.fullmatch(r'[A-Za-z_]\w*', a):
+                        seen[a].add(None)
+            words = c.words if idx is None else c.words[idx + 1:] if name in DECLARERS else []
             for w in words:
                 m = ASSIGN.match(w)
-                if m and '$' not in w and '`' not in w:
-                    env[m.group(1)] = w[m.end():]
-    return env
+                if m:
+                    seen[m.group(1)].add(None if '$' in w or '`' in w else w[m.end():])
+    envs = [{}]
+    for k, vals in sorted(seen.items()):
+        if None in vals or len(envs) * len(vals) > cap:
+            continue
+        envs = [dict(e, **{k: v}) for e in envs for v in sorted(vals)]
+    return envs if envs != [{}] else []
 
 
 # ---------------------------------------------------------------- nested commands
@@ -532,7 +554,7 @@ class Filter:
 
 def pgrep_spec(args):
     s = {'full': False, 'exact': False, 'icase': False, 'noanc': False, 'restricted': False,
-         'count': False, 'pattern': None}
+         'count': False, 'list_full': False, 'list_name': False, 'pattern': None}
     j = 0
     while j < len(args):
         a = args[j]
@@ -552,6 +574,10 @@ def pgrep_spec(args):
                 s['noanc'] = True
             elif nm == 'count':
                 s['count'] = True
+            elif nm == 'list-full':
+                s['list_full'] = True
+            elif nm == 'list-name':
+                s['list_name'] = True
             elif nm == 'inverse':
                 return None
             elif nm in PG_RESTRICT_LONG:
@@ -574,6 +600,10 @@ def pgrep_spec(args):
                     s['noanc'] = True
                 elif ch == 'c':
                     s['count'] = True
+                elif ch == 'a':
+                    s['list_full'] = True
+                elif ch == 'l':
+                    s['list_name'] = True
                 elif ch == 'v':
                     return None
                 elif ch in PG_ARG_SHORT:
@@ -725,7 +755,20 @@ def grep_counts(args):
                                   and not a[1:2].isdigit()) for a in args)
 
 
-AWK_RE = re.compile(r'(!~\s*|!\s*|~\s*|^\s*|[(&|{]\s*)/((?:\\.|\[[^\]]*\]|[^/\\\n\[])+)/')
+AWK_ATOM = re.compile(r'^(!?)\s*(?:\$\w+\s*(!?~)\s*)?/((?:\\.|\[[^\]]*\]|[^/\\\n\[])+)/$')
+
+
+class AwkPattern:
+    """An awk pattern as an OR of ANDs of /re/ atoms. An atom we cannot read ($2=="x", NR>1)
+    counts as true, which keeps the line: unknown never clears a shell."""
+    invert = False
+
+    def __init__(self, ors):
+        self.ors = ors
+        self.rx = next((f.rx for ands in ors for f in ands if f is not None and not f.invert), None)
+
+    def keeps(self, text):
+        return any(all(f is None or f.keeps(text) for f in ands) for ands in self.ors)
 
 
 def awk_filters(args):
@@ -747,15 +790,22 @@ def awk_filters(args):
         break
     if not prog:
         return None
-    fs = []
-    for m in AWK_RE.finditer(prog):
-        inv = m.group(1).lstrip().startswith('!')
-        if re.search(r'\$[{A-Za-z_]', m.group(2)):        # a shell variable in the regex
-            if not inv:
-                return 'unknown'
-            continue
-        fs.append(Filter([m.group(2)], 'ere', invert=inv))
-    return fs or None
+    pattern = prog.split('{', 1)[0].strip()             # the action block filters nothing we read
+    if not pattern or '(' in pattern:
+        return None
+    ors = []
+    for part in pattern.split('||'):
+        ands = []
+        for atom in part.split('&&'):
+            m = AWK_ATOM.match(atom.strip())
+            if not m or re.search(r'\$[{A-Za-z_]', m.group(3)):   # unreadable, or a shell variable
+                ands.append(None)
+                continue
+            ands.append(Filter([m.group(3)], 'ere', invert=bool(m.group(1)) != (m.group(2) == '!~')))
+        ors.append(ands)
+    if all(f is None for ands in ors for f in ands):
+        return None
+    return [AwkPattern(ors)]
 
 
 def filters(name, args):
@@ -774,43 +824,65 @@ def short(s, n=100):
 
 
 class Hit:
-    def __init__(self, desc, label, snip, how, cands):
+    def __init__(self, desc, label, snip, how, cands, pipe=False):
         self.desc, self.label, self.snip, self.how, self.cands = desc, label, snip, how, cands
+        self.pipe = pipe                                 # the PIDs reach the kill through a pipe
 
 
-def guarded(text, var):
-    """True when text compares $var with $$ (`[ "$p" != "$$" ] && kill "$p"`)."""
-    v, d = r'"?\$\{?%s\}?"?' % re.escape(var), r'"?\$\$"?'
-    return re.search(r'%s\s*(?:!=|-ne)\s*%s|%s\s*(?:!=|-ne)\s*%s' % (v, d, d, v), text) is not None
+class Killer:
+    """A kill command, and the guards an && chain or if puts before it:
+    ('self', var, shell command line) for [ "$var" != "$$" ], which spares only the shell whose
+    $$ it is; ('check', var, [Filter]) for `ps -p $var -o args= | grep -q X`."""
+    def __init__(self, text, guards):
+        self.text, self.guards = text, guards
 
 
 class Scan:
     def __init__(self, text):
         self.text = text
         self.hits, self.killers = [], []
-        self.checks = collections.defaultdict(list)      # var -> [[Filter]] from per-PID checks
 
     def verdict(self, h):
         if h.how in ('pkill', 'killcmd', 'pipe-kill', 'loop'):
             return 'deny'
-        if h.how.startswith('var:'):
-            var = h.how[4:]
-            if not any(re.search(r'\$\{?%s\b' % re.escape(var), k) for k in self.killers):
-                return 'warn'
-            if guarded(self.text, var):
-                return 'allow'
+        if not h.how.startswith('var:'):
+            return 'warn'
+        var = h.how[4:]
+        ref = re.compile(r'\$\{?%s\b' % re.escape(var))
+        kills = [k for k in self.killers if ref.search(k.text)]
+        if not kills:
+            return 'warn'
+        for k in kills:
             cands = h.cands
-            for fs in self.checks.get(var, []):           # `ps -p $p -o args= | grep -q X && kill $p`
-                cands = [(lab, t) for lab, t in cands if all(f.keeps(t) for f in fs)]
-            return 'deny' if cands else 'allow'
-        return 'warn'
+            for kind, v, x in k.guards:
+                if v != var:
+                    continue
+                if kind == 'self' and not h.pipe:        # a piped loop runs in a subshell: $$ is not it
+                    cands = [c for c in cands if c[1] != x]
+                elif kind == 'check':
+                    cands = [c for c in cands if all(f.keeps(c[1]) for f in x)]
+            if cands:
+                return 'deny'
+        return 'allow'
+
+
+def loops_forever(lead, found_true):
+    """A while/until condition that a self-match keeps true (found_true) or false: does the loop
+    ever end? while runs on success, until on failure, ! flips the status."""
+    cond = found_true != ('!' in lead)
+    return cond if 'while' in lead else not cond
 
 
 def subst_sink(cmd, wi, idx, name, lead):
     """Where the output of a substitution in word wi of cmd goes."""
     w = cmd.words
     if set(lead) & {'while', 'until'}:
-        return 'loop'
+        found = None
+        if name == 'kill' and w[idx + 1:idx + 2] == ['-0']:
+            found = True                                 # kill -0 on a live PID succeeds
+        elif name in ('[', 'test', '[['):
+            found = True if '-n' in w else False if '-z' in w else None
+        return 'loop' if found is not None and loops_forever(lead, found) else 'status'
     if wi < 0:
         return 'subst'
     if w and w[0] == 'for' and len(w) > 2 and w[2] == 'in' and wi > 2:
@@ -823,39 +895,47 @@ def subst_sink(cmd, wi, idx, name, lead):
     return 'subst'
 
 
-def register_check(pl, scan):
-    """Record `ps -p $p -o args= | grep X` or `tr ... < /proc/$p/cmdline | grep X` as a check
-    that a PID in $p must pass before it is killed."""
-    if len(pl) < 2:
-        return
-    i0, n0, _ = resolve(pl[0].words)
-    if n0 is None:
-        return
-    var = None
-    if n0 == 'ps':
-        a = pl[0].words[i0 + 1:]
-        for j, w in enumerate(a):
-            nxt = a[j + 1] if w in ('-p', '--pid', '-q', 'p') and j + 1 < len(a) else w[2:] if w.startswith('-p') else ''
-            m = VAR_WORD.match(nxt)
-            if m:
-                var = m.group(1)
-                break
-    else:
-        for w in pl[0].words + pl[0].redirs:
-            m = PROC_CMDLINE.search(w)
-            if m:
-                var = m.group(1)
-                break
-    if not var:
-        return
-    fs_all = []
-    for c in pl[1:]:
-        i2, n2, _ = resolve(c.words)
-        fs = filters(n2, c.words[i2 + 1:]) if n2 else None
-        if isinstance(fs, list):
-            fs_all += fs
-    if fs_all:
-        scan.checks[var].append(fs_all)
+def guards_of(pl, self_text, sep):
+    """Guards pl sets up for the command an && (or || for an equality test) puts after it."""
+    out = []
+    if len(pl) == 1:                                     # [ "$p" != "$$" ] && ..., [ "$p" = "$$" ] || ...
+        i, n, _ = resolve(pl[0].words)
+        if n in ('[', 'test', '[['):
+            a = pl[0].words[i + 1:]
+            ops = ('!=', '-ne') if sep == '&&' else ('=', '==', '-eq')
+            for j in range(len(a) - 2):
+                if a[j + 1] in ops:
+                    for v, o in ((a[j], a[j + 2]), (a[j + 2], a[j])):
+                        m = VAR_WORD.match(v)
+                        if m and o == '$$':
+                            out.append(('self', m.group(1), self_text))
+    if sep == '&&' and len(pl) >= 2:                     # ps -p $p -o args= | grep -q X && ...
+        i0, n0, _ = resolve(pl[0].words)
+        var = None
+        if n0 == 'ps':
+            a = pl[0].words[i0 + 1:]
+            for j, w in enumerate(a):
+                nxt = a[j + 1] if w in ('-p', '--pid', '-q', 'p') and j + 1 < len(a) else w[2:] if w.startswith('-p') else ''
+                m = VAR_WORD.match(nxt)
+                if m:
+                    var = m.group(1)
+                    break
+        elif n0 is not None:
+            for w in pl[0].words + pl[0].redirs:
+                m = PROC_CMDLINE.search(w)
+                if m:
+                    var = m.group(1)
+                    break
+        if var:
+            fs_all = []
+            for c in pl[1:]:
+                i2, n2, _ = resolve(c.words)
+                fs = filters(n2, c.words[i2 + 1:]) if n2 else None
+                if isinstance(fs, list):
+                    fs_all += fs
+            if fs_all:
+                out.append(('check', var, fs_all))
+    return out
 
 
 def read_var(args):
@@ -875,23 +955,25 @@ def read_var(args):
 
 
 def snippet(f, text):
-    m = f.rx.search(text) if f is not None else None
+    rx = getattr(f, 'rx', None)
+    m = rx.search(text) if rx is not None else None
     s, e = m.span() if m else (0, 0)
     return short(text[max(0, s - 30):e + 30], 90)
 
 
-def lookup(pl, k, name, args, targets, scan, sink, lead):
+def lookup(pl, k, name, args, targets, scan, sink, lead, self_text):
     cands = [(SHELL, t) for t in targets]
     peers = [('`%s` in the same pipeline' % short(' '.join(c.words), 40), ' '.join(c.words))
              for j, c in enumerate(pl) if j != k and c.words]
     count = False
+    view = None                                          # what downstream filters see of a process
     if name == 'ps':
         selected, full = ps_spec(args)
         if selected or not full:
             return
         cands = [(lab, UNPRINTABLE.sub('?', t)) for lab, t in cands + peers]
         cands.append(('`ps` itself', ' '.join(pl[k].words)))
-        first, desc = None, ' | '.join(' '.join(c.words) for c in pl[k:])
+        first, desc, view = None, ' | '.join(' '.join(c.words) for c in pl[k:]), lambda t: t
     else:
         spec = pgrep_spec(args)
         if not spec or spec['restricted'] or spec['pattern'] is None or VAR.search(spec['pattern']):
@@ -904,7 +986,12 @@ def lookup(pl, k, name, args, targets, scan, sink, lead):
             sib = [(lab, proc_name(t)) for lab, t in sib]
         cands = [(lab, t) for lab, t in ([] if spec['noanc'] else anc) + sib if first.keeps(t)]
         desc, count = '%s %s' % (name, ' '.join(args)), spec['count']
-    filtered, how = False, None
+        if spec['list_full']:                            # pgrep -a prints PID and command line
+            view = (lambda t: t) if spec['full'] else None
+        elif spec['list_name']:                          # pgrep -l prints PID and name
+            view = proc_name if spec['full'] else (lambda t: t)
+        # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
+    filtered, how, pipe = False, None, False
     for c in pl[k + 1:]:
         i2, n2, _ = resolve(c.words)
         a2 = c.words[i2 + 1:] if n2 else []
@@ -912,23 +999,23 @@ def lookup(pl, k, name, args, targets, scan, sink, lead):
             how = how or 'pipe-kill'
         elif n2 == 'read':
             v = read_var(a2)
-            how = how or ('var:' + v if v else 'pipe')
+            how, pipe = how or ('var:' + v if v else 'pipe'), True
         elif c.words and cmd_name(c.words[0]) in ('xargs', 'parallel'):
             how = how or 'pipe'
         if n2 == 'wc' or (n2 in GREPS and grep_counts(a2)):
             count = True
         fs = filters(n2, a2) if n2 else None
-        if fs == 'unknown':
+        if fs == 'unknown' and view is not None:
             return
-        if fs == 'noself':
-            cands = [(lab, t) for lab, t in cands if lab != SHELL]
+        if fs == 'noself':                               # grep -v $$: drops this shell's PID only
+            cands = [c2 for c2 in cands if c2[1] != self_text]
             continue
-        if not fs:
+        if not isinstance(fs, list) or view is None:
             continue
         filtered = True
         if first is None:
             first = next((f for f in fs if not f.invert), None)
-        cands = [(lab, t) for lab, t in cands if all(f.keeps(t) for f in fs)]
+        cands = [(lab, t) for lab, t in cands if all(f.keeps(view(t)) for f in fs)]
     if (name == 'ps' and not filtered) or not cands:
         return
     if name == 'pkill':
@@ -938,7 +1025,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead):
     elif sink:
         how = sink
     elif set(lead) & {'while', 'until'}:
-        how = 'loop'
+        how = 'loop' if loops_forever(lead, True) else 'status'
     elif pl.sep in ('&&', '||') or set(lead) & {'if', 'elif', '!'}:
         how = 'status'
     elif count:
@@ -946,29 +1033,42 @@ def lookup(pl, k, name, args, targets, scan, sink, lead):
     else:
         return
     label, text = cands[0]
-    scan.hits.append(Hit(short(desc), label, snippet(first, text), how, cands))
+    scan.hits.append(Hit(short(desc), label, snippet(first, text), how, cands, pipe))
+
+
+def execs(cmd):
+    """True when cmd is one external command the shell can replace itself with (exec)."""
+    idx, name, lead = resolve(cmd.words)
+    if name is None or lead or name in SHELL_BUILTINS:
+        return False
+    return not any(cmd_name(w) in ('command', 'builtin') for w in cmd.words[:idx])
 
 
 def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None):
     """Record in scan every self-matching lookup in text. targets: the command lines of the
     processes on this machine that run text; own: the command line of a shell started just to
-    run text, which it leaves by exec when text is one simple command."""
+    run text, which it leaves by exec when text is one external command."""
     if depth > 12 or not text:
         return
     try:
         pipelines = parse(text, env)
-        local = literal_env(pipelines)
-        if local:
-            env = dict(env or {}, **local)
-            pipelines = parse(text, env)
+        parsed = [(dict(env or {}, **e), parse(text, dict(env or {}, **e))) for e in literal_envs(pipelines)]
     except (ValueError, IndexError):
         return                                           # cannot follow it: allow
+    for env, pipelines in parsed or [(env, pipelines)]:  # one pass per reading of $NAME; worst wins
+        analyze_parsed(pipelines, targets, scan, depth, sink, own, env)
+
+
+def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
     single = (own is not None and len(pipelines) == 1 and len(pipelines[0]) == 1
-              and not pipelines[0][0].redirected and pipelines[0].sep in (None, '\n'))
+              and not pipelines[0][0].redirected and pipelines[0].sep in (None, '\n')
+              and execs(pipelines[0][0]))
     full = targets + [own] if own else targets
     here = targets if single else full
+    self_text = full[-1] if full else None               # the shell whose $$ this text sees
+    chain = []                                           # guards an && or if hands to this pipeline
     for pl in pipelines:
-        register_check(pl, scan)
+        lead0 = resolve(pl[0].words)[2] if pl else []
         for k, cmd in enumerate(pl):
             idx, name, lead = resolve(cmd.words)
             for wi, sub in cmd.subs:
@@ -979,7 +1079,7 @@ def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None):
             near = here + [' '.join(cmd.words[j:]) for j in range(idx)
                            if cmd_name(cmd.words[j]) in PARENT_WRAPPERS]
             if is_killer(name, args):
-                scan.killers.append(' '.join(argv))
+                scan.killers.append(Killer(' '.join(argv), chain))
             for inner, mode, line in runs(name, args, argv):
                 if mode == 'remote':
                     analyze(inner, [], scan, depth + 1, sink, line, env)
@@ -995,7 +1095,13 @@ def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None):
                     if remote is None or (rn and stdin_shell(rn, rw[ri + 1:])):
                         analyze(doc, ['bash -c ' + remote] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
-                lookup(pl, k, name, args, near, scan, sink, lead)
+                lookup(pl, k, name, args, near, scan, sink, lead, self_text)
+        if pl.sep in ('&&', '||'):
+            chain = chain + guards_of(pl, self_text, pl.sep)
+        elif set(lead0) & {'if', 'elif'}:                # if CHECK; then kill ...
+            chain = chain + guards_of(pl, self_text, '&&')
+        else:
+            chain = []
 
 
 DENY_FIX = (
@@ -1141,6 +1247,37 @@ CASES = [
     ('allow', "ssh host bash -s <<'EOF'\npkill -f myserver\necho done\nEOF"),
     ('allow', "python3 - <<'EOF'\nprint(\"don't pkill -f myserver\")\nEOF"),
     ('allow', "pkill -f myserver # self-match-ok"),
+    # review round 1 (PR #3)
+    # a per-PID check guards a kill only when it controls it
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep -q '^python'; kill "$p"; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do kill "$p"; ps -p "$p" -o args= | grep -q '^python' && echo left; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do if ps -p "$p" -o args= | grep -q '^python'; then kill "$p"; fi; done"""),
+    # $$ spares only the shell it names
+    ('deny', """bash -c 'for p in $(pgrep -f worker.py); do [ "$p" != "$$" ] && kill "$p"; done'"""),
+    ('allow', """for p in $(pgrep -f worker.py); do [ "$p" = "$$" ] || kill "$p"; done"""),
+    ('deny', """pgrep -f worker.py | while read p; do [ "$p" != "$$" ] && kill "$p"; done"""),
+    # a loop hangs only when the self-match keeps it going
+    ('warn', "until pgrep -f worker.py >/dev/null; do sleep 1; done"),
+    ('warn', "while ! pgrep -f worker.py >/dev/null; do sleep 1; done"),
+    ('deny', "while pgrep -f worker.py >/dev/null; do sleep 1; done"),
+    ('deny', 'while [ -n "$(pgrep -f worker.py)" ]; do sleep 1; done'),
+    ('warn', 'until [ -n "$(pgrep -f worker.py)" ]; do sleep 1; done'),
+    ('warn', 'while [ -z "$(pgrep -f worker.py)" ]; do sleep 1; done'),
+    # a variable set twice is read both ways; a prefix assignment resolves nothing
+    ('deny', """PAT=worker.py; pkill -f "$PAT"; PAT='[s]afe'"""),
+    ('allow', """PAT='[w]orker.py'; pkill -f "$PAT"; PAT='[s]afe'"""),
+    ('allow', 'PAT=worker.py pkill -f "$PAT"'),
+    # plain pgrep prints PIDs: a text filter after it removes nothing
+    ('deny', "pgrep -f worker.py | grep -v bash | xargs kill"),
+    ('allow', "pgrep -af worker.py | grep -v bash | awk '{print $1}' | xargs kill"),
+    ('allow', "pgrep -f worker.py | grep -vw $$ | xargs kill"),
+    # awk keeps || and &&
+    ('deny', "ps -eo pid,args | awk '/worker.py/ || /[o]ther/ {print $1}' | xargs kill"),
+    ('allow', "ps -eo pid,args | awk '/worker.py/ && !/awk/ && !/bash/ {print $1}' | xargs kill"),
+    ('deny', """ps -eo pid,args | awk '$2=="python" || /worker.py/ {print $1}' | xargs kill"""),
+    # a shell running a builtin stays alive
+    ('deny', """ssh host 'eval "pkill -f worker.py"'"""),
+    ('allow', "ssh host 'exec pkill -f worker.py'"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
