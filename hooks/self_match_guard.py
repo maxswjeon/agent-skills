@@ -178,7 +178,7 @@ def lex(text, env=None):
     NAME; the bodies of $(...), `...`, <(...) and >(...) are returned as substitutions: text the
     shell runs in a subshell."""
     toks, docs, pending = [], [], []
-    st = {'word': None, 'subs': [], 'delim': None, 'quoted': False}
+    st = {'word': None, 'subs': [], 'delim': None, 'quoted': False, 'hd': 0}
     i, n = 0, len(text)
 
     def add(s):
@@ -276,7 +276,11 @@ def lex(text, env=None):
             if (op[0] in '<>' or op.startswith('&>')) and (st['word'] or '').isdigit() and not st['subs']:
                 st['word'] = None                      # the fd number of 2>/dev/null
             flush()
-            toks.append(('op', op))
+            if op in ('<<', '<<-'):                     # the k-th heredoc operator reads docs[k]
+                toks.append(('op', op, st['hd']))
+                st['hd'] += 1
+            else:
+                toks.append(('op', op))
             i += len(op)
             if op in ('<<', '<<-'):
                 st['delim'] = op
@@ -339,10 +343,57 @@ def split_env(c):
         return
 
 
+class Parsed(list):
+    funcs = {}                                           # name -> Parsed body of each function defined
+
+
+def cut_functions(toks):
+    """Take `name() { ... }` and `function name [()] { ... }` out of the token stream: a body runs
+    only where the function is called. Returns the remaining tokens and {name: body tokens}."""
+    out, funcs, i = [], {}, 0
+    while i < len(toks):
+        t = toks[i]
+        name, j = None, None
+        at_start = i == 0 or toks[i - 1][0] == 'op' or toks[i - 1][1] in LEAD
+        if (at_start and t[0] == 'w' and re.fullmatch(r'[A-Za-z_][\w.:-]*', t[1]) and not t[2]
+                and toks[i + 1:i + 3] == [('op', '('), ('op', ')')]):
+            name, j = t[1], i + 3
+        elif at_start and t[0] == 'w' and t[1] == 'function' and i + 1 < len(toks) and toks[i + 1][0] == 'w':
+            name, j = toks[i + 1][1], i + 2
+            if toks[j:j + 2] == [('op', '('), ('op', ')')]:
+                j += 2
+        if name is not None:
+            while j < len(toks) and toks[j] == ('op', '\n'):
+                j += 1
+            if j < len(toks) and toks[j][0] == 'w' and toks[j][1] == '{':
+                depth, k = 0, j
+                while k < len(toks):
+                    if toks[k][0] == 'w' and toks[k][1] == '{':
+                        depth += 1
+                    elif toks[k][0] == 'w' and toks[k][1] == '}':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    k += 1
+                funcs[name] = toks[j + 1:k]
+                i = k + 1
+                continue
+        out.append(t)
+        i += 1
+    return out, funcs
+
+
 def parse(text, env=None):
     toks, docs = lex(text, env)
-    out, st = [], {'pl': Pipeline(), 'cmd': None, 'depth': 0}
-    target, nd = False, 0
+    toks, bodies = cut_functions(toks)
+    out = assemble(toks, docs)
+    out.funcs = {name: assemble(body, docs) for name, body in bodies.items()}
+    return out
+
+
+def assemble(toks, docs):
+    out, st = Parsed(), {'pl': Pipeline(), 'cmd': None, 'depth': 0}
+    target = False
 
     def cmd():
         if st['cmd'] is None:
@@ -371,12 +422,10 @@ def parse(text, env=None):
                 close_cmd()
             elif op in REDIRS:
                 cmd().redirected = True
-                if op in ('<<', '<<-'):
-                    if nd < len(docs):
-                        body, subs = docs[nd]
-                        cmd().docs.append(body)
-                        cmd().subs += [(-1, x) for x in subs]
-                    nd += 1
+                if op in ('<<', '<<-') and len(t) > 2 and t[2] < len(docs):
+                    body, subs = docs[t[2]]
+                    cmd().docs.append(body)
+                    cmd().subs += [(-1, x) for x in subs]
                 target = True
             else:
                 if op == '(':
@@ -389,9 +438,9 @@ def parse(text, env=None):
         if target:                                       # redirect target: not an argument
             target = False
             c.redirs.append(t[1])
-            c.subs += [(-1, s) for s in t[2]]
+            c.subs += [(-1, x) for x in t[2]]
             continue
-        c.subs += [(len(c.words), s) for s in t[2]]
+        c.subs += [(len(c.words), x) for x in t[2]]
         c.words.append(t[1])
     close_pl(None)
     return out
@@ -782,6 +831,11 @@ def ps_row_of(fields, text):
     return ' '.join(out)
 
 
+def ps_num(fields):
+    """The positions of numeric columns (PID and the like) in a ps row."""
+    return {j for j, f in enumerate(fields or []) if f in NUM_FIELDS}
+
+
 def ps_fields(fields, text):
     """awk's fields of the ps row of the process running text, None where unknown."""
     if fields is None:
@@ -872,6 +926,7 @@ def grep_filters(name, args):
         if not ops:
             return None
         pats = [ops[0]]
+    pats = [x for p in pats for x in p.split('\n')]    # grep: one pattern per line
     if fromfile or any(VAR.search(p) for p in pats):     # known only at run time
         if inv and not fromfile:                         # grep -v ...$$...: the shell's own PID
             own = [p.replace('$$', SELF_PID) for p in pats]
@@ -891,14 +946,26 @@ AWK_RE_ATOM = re.compile(r'^(!?)\s*(?:\$(\w+)\s*(!?~)\s*)?/((?:\\.|\[[^\]]*\]|[^
 AWK_CMP_ATOM = re.compile(r'^\$(\w+)\s*(==|!=)\s*(?:"([^"]*)"|([^\s"]+))$')
 
 
+NUM_SAMPLES = ['1', '42', '4242', '424242', '4194304']
+ANY_SAMPLES = ['X_', '1', '42', '424242', 'root', 'user', '00:00:01', 'pts/0', 'S+', '?', '0.0']
+NUM_FIELDS = {'pid', 'ppid', 'pgid', 'pgrp', 'sid', 'sess', 'tgid', 'tid', 'lwp', 'spid', 'tpgid',
+              'uid', 'euid', 'ruid', 'suid', 'gid', 'egid', 'rgid', 'nlwp', 'pri', 'ni', 'rss', 'vsz',
+              'sz', 'psr', 'c'}
+
+
 class Row:
     """One output line of ps or pgrep -a/-l: awk's fields (None for a column we cannot know,
-    such as a PID), and the whole line twice, with two stand-ins for the unknown columns, so a
-    filter whose answer depends on them (grep '^[0-9]') is seen to be unknown."""
-    def __init__(self, fields, text):
+    such as a PID), and the whole line written with many stand-ins for the unknown columns
+    (PID-like numbers where the column is numeric, names, times, ttys otherwise). A filter is
+    trusted only when every version gives the same answer; otherwise the line is kept."""
+    def __init__(self, fields, text, num=()):
         self.fields = fields
-        self.lines = [text, text] if fields is None else \
-            [' '.join(a if f is None else f for f in fields) for a in ('1', 'X_')]
+        if fields is None:
+            self.lines = [text]
+        else:
+            self.lines = [' '.join((NUM_SAMPLES[i % len(NUM_SAMPLES)] if j in num else a) if f is None else f
+                                   for j, f in enumerate(fields))
+                          for i, a in enumerate(ANY_SAMPLES)]
         self.line = self.lines[0]
 
 
@@ -918,7 +985,17 @@ def row_field(row, field):
     return fields[n - 1] if n <= len(fields) else ''
 
 
-def awk_atom(text):
+def awk_custom_fs(args, prog):
+    """True when awk splits fields on something other than blanks (-F, -v FS=, FS= in the program)."""
+    for j, a in enumerate(args):
+        if a.startswith('-F') or a.startswith('--field-separator') or a.startswith('-vFS='):
+            return True
+        if a == '-v' and j + 1 < len(args) and args[j + 1].startswith('FS='):
+            return True
+    return bool(prog and re.search(r'\bFS\s*=', prog))
+
+
+def awk_atom(text, custom_fs=False):
     """(test, regex) for one awk condition, where test(row) is True, False, or None when the
     column is unknown; None when we cannot read the condition; 'var' for a regex that holds a
     shell variable."""
@@ -928,6 +1005,8 @@ def awk_atom(text):
         if re.search(r'\$[{A-Za-z_]', m.group(4)):
             return None if neg else 'var'
         rx, field = Filter([m.group(4)], 'ere').rx, m.group(2) or '0'
+        if custom_fs and field != '0':
+            return None                                  # $N under -F: columns we do not split the same way
 
         def test(row):
             if field == '0':
@@ -940,6 +1019,8 @@ def awk_atom(text):
     if m:
         field, eq = m.group(1), m.group(2) == '=='
         lit = m.group(3) if m.group(3) is not None else m.group(4)
+        if custom_fs and field != '0':
+            return None
 
         def test(row):
             v = row_field(row, field)
@@ -1072,14 +1153,14 @@ def awk_filters(args):
     rules = awk_rules(prog)
     if not rules:
         return None
-    ors, rx = [], None
+    ors, rx, custom = [], None, awk_custom_fs(args, prog)
     for pat in rules:                                    # a line is printed if any rule takes it
         if pat is None:
             return [AwkPattern([[None]], None)]
         for part in pat.split('||'):
             ands = []
             for atom in part.split('&&'):
-                a = awk_atom(atom.strip())
+                a = awk_atom(atom.strip(), custom)
                 if a == 'var':
                     return 'unknown'                     # the regex is known only at run time
                 ands.append(a[0] if a else None)
@@ -1149,7 +1230,7 @@ class Scan:
                 if kind == 'self' and not h.pipe:        # a piped loop runs in a subshell: $$ is not it
                     cands = [c for c in cands if c[1] != x]
                 elif kind == 'check':                    # what the check's ps prints of each candidate
-                    row = (lambda t: Row(ps_fields(g[3], t), t)) if g[3] is not None else (lambda t: t)
+                    row = (lambda t: Row(ps_fields(g[3], t), t, ps_num(g[3]))) if g[3] is not None else (lambda t: t)
                     cands = [c for c in cands if all(f.keeps(row(c[1])) for f in x)]
             if any(not is_peer(lab) for lab, _ in cands):
                 return 'deny'
@@ -1222,8 +1303,8 @@ def guards_of(pl, self_text, sep):
         return out
     if len(pl) == 1:                                     # [ "$p" != "$$" ] && ..., [ "$p" = "$$" ] || ...
         i, n, _ = resolve(pl[0].words)
-        if n in ('[', 'test', '[['):
-            a = pl[0].words[i + 1:]
+        a = pl[0].words[i + 1:] if i is not None else []
+        if n in ('[', 'test', '[[') and not set(a) & {'-o', '||', '!', '(', ')'}:   # -a, && still imply it
             ops = ('!=', '-ne') if sep == '&&' else ('=', '==', '-eq')
             for j in range(len(a) - 2):
                 if a[j + 1] in ops:
@@ -1344,7 +1425,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
         cands = [(lab, UNPRINTABLE.sub('?', t)) for lab, t in cands + peers]
         cands.append(('`ps` itself', ' '.join(pl[k].words)))
         first, desc = None, ' | '.join(' '.join(c.words) for c in pl[k:])
-        view = lambda t: Row(ps_fields(fields, t), t)
+        view = lambda t: Row(ps_fields(fields, t), t, ps_num(fields))
         selfrow = (lambda t: ps_row_of(fields, t)) if fields is not None else None
         pid_first = bool(fields) and fields[0] == 'pid'
     else:
@@ -1361,11 +1442,11 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
         desc, count = '%s %s' % (name, ' '.join(args)), spec['count']
         selfrow, pid_first = (lambda t: SELF_PID), True  # plain pgrep prints PIDs
         if spec['list_full']:                            # pgrep -a prints PID and command line
-            view = (lambda t: Row([None] + t.split(), t)) if spec['full'] else None
+            view = (lambda t: Row([None] + t.split(), t, {0})) if spec['full'] else None
             selfrow = (lambda t: SELF_PID + ' ' + t) if spec['full'] else None
         elif spec['list_name']:                          # pgrep -l prints PID and name
             nm = proc_name if spec['full'] else (lambda t: t)
-            view = lambda t: Row([None, nm(t)], nm(t))
+            view = lambda t: Row([None, nm(t)], nm(t), {0})
             selfrow = lambda t: SELF_PID + ' ' + nm(t)
         # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
     filtered, how, pipe, blind = False, None, False, False
@@ -1400,7 +1481,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text, loopc=None, 
         if not (n2 and keeps_lines(n2, a2)):            # this stage rewrites the lines
             view = None                                  # later text filters clear nothing
             prog = awk_prog(a2) if n2 in ('awk', 'gawk', 'mawk', 'nawk') else None
-            selfrow = (lambda t: SELF_PID) if (pid_first and prog
+            selfrow = (lambda t: SELF_PID) if (pid_first and prog and not awk_custom_fs(a2, prog)
                                                and re.fullmatch(r'\s*\{\s*print\s+\$1\s*;?\s*\}\s*', prog)) else None
     if (name == 'ps' and not filtered) or not cands:
         return
@@ -1455,7 +1536,8 @@ def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None, ctx=Non
         analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx, subshell)
 
 
-def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, subshell=False):
+def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, subshell=False, funcs=None):
+    funcs = funcs if funcs is not None else getattr(pipelines, 'funcs', {})
     single = (own is not None and len(pipelines) == 1 and len(pipelines[0]) == 1
               and not pipelines[0][0].redirected and pipelines[0].sep in (None, '\n')
               and proc_name(own) in EXEC_SHELLS and execs(pipelines[0][0]))
@@ -1502,6 +1584,8 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             if name is None:
                 continue
             args, argv = cmd.words[idx + 1:], cmd.words[idx:]
+            if cmd.words[idx] in funcs and depth < 12:   # a function runs its body here, in this shell
+                analyze_parsed(funcs[cmd.words[idx]], full, scan, depth + 1, sink, None, env, ctx, subshell, funcs)
             if name in ('break', 'exit', 'return'):     # a way out of the loops around it
                 n = int(args[0]) if name == 'break' and args[:1] and args[0].isdigit() else 1
                 for c in bodies:
@@ -1758,7 +1842,7 @@ CASES = [
     # review round 3 (PR #3)
     ('deny', "pgrep -af worker.py | grep '^[0-9]' | awk '{print $1}' | xargs kill"),
     ('deny', "ps -eo pid,args | grep '^ *[0-9]' | grep worker.py | awk '{print $1}' | xargs kill"),
-    ('deny', "ps -eo pid,args | grep -v '^ *[0-9]' | grep worker.py | awk '{print $1}' | xargs kill"),   # the PID column is unknown: kept
+    ('allow', "ps -eo pid,args | grep -v '^ *[0-9]' | grep worker.py | awk '{print $1}' | xargs kill"),   # every ps row starts with its PID
     ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep -q '^python' && echo python || kill "$p"; done"""),
     ('allow', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep -q '^python' && kill "$p" || echo skip; done"""),
     ('deny', """for p in $(pgrep -f worker.py); do echo "$p" || ps -p "$p" -o args= | grep -q '^python' && kill "$p"; done"""),
@@ -1825,6 +1909,16 @@ CASES = [
     ('deny', "exec pkill -f worker.py &"),
     ('deny', "(exec pkill -f worker.py)"),
     ('allow', "exec pkill -f worker.py"),
+    # review round 8 (PR #3)
+    ('deny', "pgrep -af worker.py | grep -E '^[0-9]{2,} ' | awk '{print $1}' | xargs kill"),
+    ('deny', """ps -eo pid,args | awk -F/ '$2=="bin" && /worker.py/ {print $1}' | xargs kill"""),
+    ('deny', """for p in $(pgrep -f worker.py); do [ "$p" != "$$" -o 1 = 1 ] && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do [ "$p" != "$$" -a -n "$p" ] && kill "$p"; done"""),
+    ('allow', "cleanup() { pkill -f worker.py; }; echo ready"),
+    ('deny', "cleanup() { pkill -f worker.py; }; echo ready; cleanup"),
+    ('allow', "function stop {\n  pkill -f worker.py\n}\necho defined"),
+    ('deny', "function stop() { pkill -f worker.py; }\nstop"),
+    ('deny', "ps -eo pid,args | grep -e 'worker.py\n[o]ther' | awk '{print $1}' | xargs kill"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
