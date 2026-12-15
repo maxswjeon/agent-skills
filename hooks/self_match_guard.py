@@ -1042,7 +1042,7 @@ def grep_filters(name, args):
     pattern), 'unknown' for a positive pattern known only at run time, 'noself' for grep -v $$."""
     dialect = {'egrep': 'ere', 'fgrep': 'fixed'}.get(name, 'bre')
     icase = inv = word = line = False
-    pats, ops, j, fromfile, context = [], [], 0, False, False
+    pats, ops, j, fromfile, context, nulldata = [], [], 0, False, False, False
     while j < len(args):
         a = args[j]
         if a == '--':
@@ -1052,6 +1052,8 @@ def grep_filters(name, args):
             nm, eq, val = a[2:].partition('=')
             if nm in ('context', 'after-context', 'before-context'):
                 context = True
+            if nm == 'null-data':
+                nulldata = True
             if nm in ('extended-regexp', 'perl-regexp'):
                 dialect = 'ere'
             elif nm == 'fixed-strings':
@@ -1099,6 +1101,8 @@ def grep_filters(name, args):
                     word = True
                 elif ch == 'x':
                     line = True
+                elif ch == 'z':
+                    nulldata = True
                 elif ch in 'efmABCdD':
                     context = context or ch in 'ABC'
                     val = body[q + 1:]
@@ -1114,8 +1118,8 @@ def grep_filters(name, args):
             continue
         ops.append(a)
         j += 1
-    if context:
-        return [KEEP_ALL]                                # context rows are not filtered
+    if context or nulldata:
+        return [KEEP_ALL]                                # context rows, or -z records spanning lines
     if not pats and not fromfile:
         if not ops:
             return None
@@ -1215,6 +1219,8 @@ def awk_atom(text, custom_fs=False):
         lit = m.group(3) if m.group(3) is not None else m.group(4)
         if custom_fs and field != '0':
             return None
+        if m.group(3) is None and not re.fullmatch(r'-?\d+(\.\d+)?', lit):
+            return None                                  # an awk variable or field, not a literal
 
         def test(row):
             v = row_field(row, field)
@@ -1306,13 +1312,13 @@ def keeps_lines(name, args):
     filter still sees the lookup's rows; False when it rewrites them (awk '{print $1}', cut, tr)."""
     if name in GREPS:
         for a in args:
-            if a in ('--only-matching', '--count', '--files-with-matches', '--files-without-match'):
+            if a in ('--only-matching', '--count', '--files-with-matches', '--files-without-match', '--null-data'):
                 return False
             if a.startswith(('--color=', '--colour=')) and a.split('=', 1)[1] == 'always':
                 return False                             # escape codes inside the matched text
             if a.startswith('-') and not a.startswith('--'):
                 for ch in a[1:]:
-                    if ch in 'ocLl':
+                    if ch in 'ocLlz':
                         return False
                     if ch in 'efmABCdD':
                         break
@@ -1683,6 +1689,26 @@ def guards_of(pl, self_text, sep):
     return out
 
 
+def read_target(cmd, idx, name, done_var):
+    """The variable a redirected input is read into: read V, mapfile/readarray ARR, or the
+    read V of the while loop this done closes."""
+    if cmd.words[:1] == ['done']:
+        return done_var
+    if name == 'read':
+        return read_var(cmd.words[idx + 1:])
+    if name in ('mapfile', 'readarray'):
+        a, j, ops = cmd.words[idx + 1:], 0, []
+        while j < len(a):
+            if a[j] in ('-d', '-n', '-O', '-s', '-u', '-C', '-c'):
+                j += 2
+                continue
+            if not a[j].startswith('-'):
+                ops.append(a[j])
+            j += 1
+        return ops[-1] if ops else 'MAPFILE'
+    return None
+
+
 def read_var(args):
     j = 0
     while j < len(args):
@@ -1945,6 +1971,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
     branch = []                                          # guards of each enclosing if ...; then branch
     cond_if = loopc = None                               # reading the condition of an if / of a loop
     bodies = []                                          # loops whose body is being read, to the done
+    loop_vars = []                                       # per open loop: the variable its `while read V` fills
     or_seen, prev = False, None                          # an || earlier in this and-or list
     for pl in pipelines:
         w0 = pl[0].words[0] if pl and pl[0].words else ''
@@ -1961,6 +1988,12 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
         for c in [c for c in bodies if c.opened and c.depth <= 0]:
             c.settle()
             bodies.remove(c)
+        done_var = loop_vars.pop() if w0 == 'done' and loop_vars else None
+        if set(lead0) & {'while', 'until'}:
+            i0, n0, _ = resolve(pl[0].words)
+            loop_vars.append(read_var(pl[0].words[i0 + 1:]) if n0 == 'read' else None)
+        elif w0 in ('for', 'select'):
+            loop_vars.append(None)
         start = prev not in ('&&', '||')                 # pl starts an and-or list
         if set(lead0) & {'if', 'elif'}:                  # a condition list starts here, even after &&
             cond_if, chain, start = ('elif' if 'elif' in lead0 else 'if'), [], True
@@ -1977,6 +2010,9 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             idx, name, lead = resolve(cmd.words)
             for wi, sub in cmd.subs:                     # the nearest consumer decides, a kill anywhere wins
                 imm = subst_sink(cmd, wi, idx, name, lead, loopc, funcs)
+                rd = read_target(cmd, idx, name, done_var) if wi < 0 else None
+                if rd:                                   # < <(pgrep ...) read into a variable
+                    imm = 'var:' + rd
                 sub_sink = 'killcmd' if 'killcmd' in (imm, sink) else imm if imm != 'subst' else sink or imm
                 analyze(sub, full, scan, depth + 1, sub_sink, None, env, ctx, True)
             w = cmd.words                                # PIDs copied from one variable into another
@@ -2425,6 +2461,15 @@ CASES = [
     ('deny', "while pgrep -f worker.py >/dev/null; do (exit 0); sleep 1; done"),
     ('deny', "while pgrep -f worker.py >/dev/null; do echo x | exit; sleep 1; done"),
     ('warn', "while pgrep -f worker.py >/dev/null; do [ -f stop ] && exit; sleep 1; done"),
+    # review round 17 (PR #3)
+    ('deny', 'while read p; do kill "$p"; done < <(pgrep -f worker.py)'),
+    ('warn', 'while read p; do echo "$p"; done < <(pgrep -f worker.py)'),
+    ('deny', 'read p < <(pgrep -f worker.py); kill "$p"'),
+    ('deny', 'mapfile -t pids < <(pgrep -f worker.py); kill "${pids[@]}"'),
+    ('deny', 'pgrep -f worker.py | grep -zvx "$$" | xargs kill'),
+    ('deny', "ps -eo pid,args | awk -v shell=/bin/bash '$2 == shell && /worker.py/ {print $1}' | xargs kill"),
+    ('deny', "ps -eo pid,args | awk '$2 == $2 && /worker.py/ {print $1}' | xargs kill"),
+    ('allow', """ps -eo pid,args | awk '$2 == "python3" && /worker.py/ {print $1}' | xargs kill"""),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
