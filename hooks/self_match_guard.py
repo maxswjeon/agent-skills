@@ -328,6 +328,7 @@ class Cmd:
         self.words, self.subs, self.docs, self.redirs = [], [], [], []   # subs: (word index or -1, text)
         self.redirected = False
         self.sub = False                                 # inside ( ... ): a subshell
+        self.stdin = False                               # input redirected: <, <<, <<<
 
 
 class Pipeline(list):
@@ -441,6 +442,8 @@ def assemble(toks, docs):
                 close_cmd()
             elif op in REDIRS:
                 cmd().redirected = True
+                if op.startswith('<'):
+                    cmd().stdin = True
                 if op in ('<<', '<<-') and len(t) > 2 and t[2] < len(docs):
                     body, subs = docs[t[2]]
                     cmd().docs.append(body)
@@ -519,12 +522,28 @@ def resolve(words):
     return None, None, lead
 
 
+def kill_zero(args):
+    """True when kill's arguments select signal 0, which only tests: -0, -s 0, -n 0, --signal 0,
+    --signal=0, -SIG0."""
+    sig = None
+    if args[:1] and args[0] in ('-s', '-n', '--signal') and len(args) > 1:
+        sig = args[1]
+    elif args[:1] and args[0].startswith('--signal='):
+        sig = args[0].split('=', 1)[1]
+    elif args[:1] and args[0].startswith('-') and len(args[0]) > 1 and not args[0].startswith('--'):
+        sig = args[0][1:]
+    if sig is None:
+        return False
+    sig = sig.upper()
+    return (sig[3:] if sig.startswith('SIG') else sig) == '0'
+
+
 def is_killer(name, args):
     """True for a command that sends a real signal: kill -0 and pkill -0 only test."""
     if name not in KILLERS:
         return False
     if name == 'kill':
-        return not (args[:1] in (['-0'], ['-l'], ['-L']) or args[:2] in (['-s', '0'], ['-n', '0']))
+        return not (args[:1] in (['-l'], ['-L'], ['--list'], ['--table']) or kill_zero(args))
     if name == 'pkill':
         spec = pgrep_spec(args)
         return not (spec and spec['signal'] in ('0', 'SIG0'))
@@ -1369,12 +1388,16 @@ class Scan:
                 if src in names and dst not in names and sees(c, h.ctx, src):
                     names.add(dst)
                     grew = True
-        if any(v in names and sees(c, h.ctx, v) for c, v in self.feeds):
-            return 'deny'                                # printed into xargs kill, or a here-string to it
+        fed = False
+        for c, v, rm in self.feeds:                      # printed into xargs kill, or a here-string to it
+            if v in names and sees(c, h.ctx, v):
+                fed = True
+                if any(not is_peer(lab) and t != rm for lab, t in h.cands):
+                    return 'deny'
         kills = [k for k in self.killers
                  if any(re.search(r'\$\{?%s\b' % re.escape(v), k.text) and sees(k.ctx, h.ctx, v) for v in names)]
         if not kills:
-            return 'warn'
+            return 'allow' if fed else 'warn'
         for k in kills:
             cands = h.cands
             for g in k.guards:
@@ -1440,7 +1463,7 @@ def subst_sink(cmd, wi, idx, name, lead, loopc=None, funcs=None):
             return 'killcmd'
     if loopc is not None:
         found = None
-        if name == 'kill' and w[idx + 1:idx + 2] == ['-0']:
+        if name == 'kill' and kill_zero(w[idx + 1:]):
             found = True                                 # kill -0 on a live PID succeeds
         elif name in ('[', 'test', '[['):
             found = True if '-n' in w else False if '-z' in w else None
@@ -1461,19 +1484,76 @@ INPUT_STAGES = {'grep', 'egrep', 'fgrep', 'awk', 'gawk', 'mawk', 'nawk', 'sed', 
                 'tail', 'sort', 'uniq', 'cat', 'tee', 'rev'}
 
 
-def depends_on_input(words):
-    """True for a pipeline stage that prints only what its input leads to (no output of its own,
-    as printf, echo, wc, cat FILE or an awk BEGIN/END rule have)."""
-    i, n, _ = resolve(words)
+STAGE_ARG_OPTS = {'head': 'nc', 'tail': 'ncs', 'cut': 'dfbc', 'sort': 'ktoST', 'uniq': 'fsw', 'sed': 'ef'}
+
+
+def stage_operands(name, args):
+    """The operands of a pipeline stage that are not option values (files, a sed script)."""
+    ops, j, argopts = [], 0, STAGE_ARG_OPTS.get(name, '')
+    while j < len(args):
+        x = args[j]
+        if x == '--':
+            ops += args[j + 1:]
+            break
+        if x.startswith('-') and len(x) > 1:
+            j += 2 if len(x) == 2 and x[1] in argopts else 1
+            continue
+        ops.append(x)
+        j += 1
+    return ops
+
+
+def grep_has_files(args):
+    """True when grep reads files (or -r) instead of its input."""
+    given, ops, j = False, [], 0
+    while j < len(args):
+        x = args[j]
+        if x == '--':
+            ops += args[j + 1:]
+            break
+        if x.startswith('--'):
+            nm, eq, _ = x[2:].partition('=')
+            given = given or nm in ('regexp', 'file')
+            j += 2 if not eq and nm in GREP_LONG_ARG | {'regexp', 'file'} else 1
+            continue
+        if x.startswith('-') and len(x) > 1 and not x[1:].isdigit():
+            if set(x[1:]) & set('rR'):
+                return True
+            for q, ch in enumerate(x[1:]):
+                if ch in 'efmABCdD':
+                    given = given or ch in 'ef'
+                    if not x[q + 2:]:
+                        j += 1
+                    break
+            j += 1
+            continue
+        ops.append(x)
+        j += 1
+    return bool(ops if given else ops[1:])
+
+
+def depends_on_input(c):
+    """True for a pipeline stage that prints only what its input leads to: no output of its own
+    (printf, echo, wc, an awk BEGIN/END rule), no file it reads instead (grep X FILE, cat FILE),
+    no redirected input."""
+    if c.stdin:
+        return False
+    i, n, _ = resolve(c.words)
     if n not in INPUT_STAGES:
         return False
-    a = words[i + 1:]
-    if n == 'cat':
-        return not [x for x in a if not x.startswith('-')]
+    a = c.words[i + 1:]
+    if n in GREPS:
+        return not grep_has_files(a)
     if n in ('awk', 'gawk', 'mawk', 'nawk'):
         prog = awk_prog(a)
-        return bool(prog) and not any(r in ('BEGIN', 'END') for r, _ in awk_parse(prog))
-    return True
+        files = [x for x in stage_operands(n, [y for k, y in enumerate(a) if not (k and a[k - 1] in ('-F', '-v'))])]
+        return bool(prog) and len(files) <= 1 and not any(r in ('BEGIN', 'END') for r, _ in awk_parse(prog))
+    if n == 'sed':
+        ops = stage_operands(n, a)
+        return len(ops) <= (0 if any(x in ('-e', '-f') or x.startswith(('-e', '-f', '--expression', '--file')) for x in a) else 1)
+    if n in ('tee', 'tr'):
+        return True
+    return not stage_operands(n, a)
 
 
 def guards_of(pl, self_text, sep):
@@ -1525,7 +1605,7 @@ def guards_of(pl, self_text, sep):
                     fs_all += fs
                 if not (n2 and keeps_lines(n2, a2)):
                     break                                # later stages see rewritten lines
-            if (fs_all and all(depends_on_input(c.words) for c in pl[1:])
+            if (fs_all and all(depends_on_input(c) for c in pl[1:])
                     and not (header is not None and all(f.keeps(header) for f in fs_all))):
                 out.append(('check', var, fs_all, fields))  # a header that passes makes it always succeed
     return out
@@ -1832,7 +1912,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                         analyze(doc, ['bash -c ' + unlit(remote)] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
                 lookup(pl, k, name, args, near, scan, sink, lead, self_text, loopc, ctx)
-        refs = set()                                     # variables printed into this pipeline so far
+        refs, drop_self = set(), False                   # variables printed into this pipeline so far
         for k, c in enumerate(pl):
             i2, n2, _ = resolve(c.words)
             a2 = c.words[i2 + 1:] if n2 else []
@@ -1840,9 +1920,12 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                                                                  and xargs_kills(c.words))
             mine = set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.redirs)))   # xargs kill <<< "$pids"
             if kills_input and (refs or (mine and cmd_name(c.words[0]) == 'xargs')):
-                scan.feeds += [(ctx, v) for v in refs | mine]
+                scan.feeds += [(ctx, v, self_text if drop_self else None) for v in refs | mine]
             elif n2 == 'read' and refs and read_var(a2):  # echo "$pids" | while read p
                 scan.aliases += [(ctx, v, read_var(a2)) for v in refs]
+            fs2 = filters(n2, a2) if n2 and refs else None
+            if isinstance(fs2, tuple) and fs2[1].keeps(SELF_PID):   # grep -v $$ over printed PIDs
+                drop_self = True
             refs |= set(re.findall(r'\$\{?([A-Za-z_]\w*)', ' '.join(c.words + c.redirs)))
         if loopc is not None:
             loopc.vals.append(loopc.cur)
@@ -2185,6 +2268,15 @@ CASES = [
     ('deny', 'pids=$(pgrep -f worker.py); echo "$pids" | while read p; do kill "$p"; done'),
     ('deny', 'pids=$(pgrep -f worker.py); xargs kill <<< "$pids"'),
     ('warn', 'pids=$(pgrep -f worker.py); echo "$pids" | wc -l'),
+    # review round 13 (PR #3)
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | grep -q Linux /proc/sys/kernel/ostype && kill "$p"; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | grep -q . < /etc/hostname && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep '^python' | head -1 | grep -q . && kill "$p"; done"""),
+    ('allow', """pids=$(pgrep -f worker.py); printf '%s\\n' "$pids" | grep -vx "$$" | xargs -r kill"""),
+    ('deny', """pids=$(pgrep -f worker.py); printf '%s\\n' "$pids" | grep -v bash | xargs -r kill"""),
+    ('warn', "/bin/kill --signal 0 $(pgrep -f worker.py)"),
+    ('warn', "kill -s 0 $(pgrep -f worker.py)"),
+    ('deny', "kill --signal TERM $(pgrep -f worker.py)"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
