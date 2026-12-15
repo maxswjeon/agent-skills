@@ -587,7 +587,8 @@ class Filter:
         self.invert = invert
 
     def keeps(self, text):
-        return bool(self.rx.search(getattr(text, 'line', text))) != self.invert
+        hits = {bool(self.rx.search(x)) for x in getattr(text, 'lines', [text])}
+        return True if len(hits) > 1 else hits.pop() != self.invert   # unknown keeps the line
 
 
 def pgrep_spec(args):
@@ -663,7 +664,7 @@ def pgrep_spec(args):
 
 def ps_spec(args):
     """(selects given processes only, prints full command lines, awk's columns or None) for ps."""
-    selected = full = unix_f = unix_F = bsd = bsd_u = False
+    selected = full = unix_f = unix_F = bsd = bsd_u = every = False
     fmt = []
     j = 0
     while j < len(args):
@@ -675,6 +676,8 @@ def ps_spec(args):
                 val = args[j] if j < len(args) else ''
             if nm in PS_SELECT_LONG:
                 selected = True
+            elif nm == 'deselect':
+                every = True
             elif nm == 'format':
                 fmt.append(val)
         elif a.startswith('-') and len(a) > 1:
@@ -686,6 +689,8 @@ def ps_spec(args):
                     full = unix_F = True
                 if ch in 'pqCsgt':
                     selected = True
+                if ch in 'eAadN':                        # every process, or the inverse of a selection
+                    every = True
                 if ch in 'pqCsgtGuUoOk':
                     val = body[q + 1:]
                     if not val:
@@ -699,6 +704,7 @@ def ps_spec(args):
         else:
             full = bsd = True                            # BSD style (aux, ax, ww) prints COMMAND
             bsd_u = bsd_u or 'u' in a
+            every = every or 'a' in a or 'x' in a
             if a.rstrip('w').endswith('o') and j + 1 < len(args):
                 j += 1
                 fmt.append(args[j])
@@ -713,7 +719,7 @@ def ps_spec(args):
         fields = ['?'] * 7 + ['args']                    # UID PID PPID C STIME TTY TIME CMD
     elif bsd:
         fields = ['?'] * 4 + ['args']                    # PID TTY STAT TIME COMMAND
-    return selected, full, fields
+    return selected and not every, full, fields
 
 
 def ps_fields(fields, text):
@@ -823,10 +829,14 @@ AWK_CMP_ATOM = re.compile(r'^\$(\w+)\s*(==|!=)\s*(?:"([^"]*)"|([^\s"]+))$')
 
 
 class Row:
-    """One output line of ps or pgrep -a: the command line, and awk's fields where we know
-    them (None for a column we cannot know, such as a PID)."""
-    def __init__(self, line, fields):
-        self.line, self.fields = line, fields
+    """One output line of ps or pgrep -a/-l: awk's fields (None for a column we cannot know,
+    such as a PID), and the whole line twice, with two stand-ins for the unknown columns, so a
+    filter whose answer depends on them (grep '^[0-9]') is seen to be unknown."""
+    def __init__(self, fields, text):
+        self.fields = fields
+        self.lines = [text, text] if fields is None else \
+            [' '.join(a if f is None else f for f in fields) for a in ('1', 'X_')]
+        self.line = self.lines[0]
 
 
 def row_field(row, field):
@@ -857,6 +867,9 @@ def awk_atom(text):
         rx, field = Filter([m.group(4)], 'ere').rx, m.group(2) or '0'
 
         def test(row):
+            if field == '0':
+                rs = {(rx.search(x) is not None) != neg for x in getattr(row, 'lines', [row])}
+                return rs.pop() if len(rs) == 1 else None
             v = row_field(row, field)
             return None if v is None else (rx.search(v) is not None) != neg
         return test, None if neg else rx
@@ -1140,7 +1153,7 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text):
         cands = [(lab, UNPRINTABLE.sub('?', t)) for lab, t in cands + peers]
         cands.append(('`ps` itself', ' '.join(pl[k].words)))
         first, desc = None, ' | '.join(' '.join(c.words) for c in pl[k:])
-        view = lambda t: Row(t, ps_fields(fields, t))
+        view = lambda t: Row(ps_fields(fields, t), t)
     else:
         spec = pgrep_spec(args)
         if not spec or spec['restricted'] or spec['pattern'] is None or VAR.search(spec['pattern']):
@@ -1154,10 +1167,10 @@ def lookup(pl, k, name, args, targets, scan, sink, lead, self_text):
         cands = [(lab, t) for lab, t in ([] if spec['noanc'] else anc) + sib if first.keeps(t)]
         desc, count = '%s %s' % (name, ' '.join(args)), spec['count']
         if spec['list_full']:                            # pgrep -a prints PID and command line
-            view = (lambda t: Row(t, [None] + t.split())) if spec['full'] else None
+            view = (lambda t: Row([None] + t.split(), t)) if spec['full'] else None
         elif spec['list_name']:                          # pgrep -l prints PID and name
             nm = proc_name if spec['full'] else (lambda t: t)
-            view = lambda t: Row(nm(t), [None, nm(t)])
+            view = lambda t: Row([None, nm(t)], nm(t))
         # plain pgrep prints only PIDs: a text filter downstream cannot tell the shell apart
     filtered, how, pipe = False, None, False
     for c in pl[k + 1:]:
@@ -1235,6 +1248,7 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
     here = targets if single else full
     self_text = full[-1] if full else None               # the shell whose $$ this text sees
     chain = []                                           # guards an && or if hands to this pipeline
+    or_seen, prev = False, None                          # an || earlier in this and-or list
     for pl in pipelines:
         lead0 = resolve(pl[0].words)[2] if pl else []
         for k, cmd in enumerate(pl):
@@ -1264,12 +1278,19 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env):
                         analyze(doc, ['bash -c ' + remote] if remote else [], scan, depth + 1, sink, None, env)
             if name in ('pgrep', 'pkill', 'ps'):
                 lookup(pl, k, name, args, near, scan, sink, lead, self_text)
-        if pl.sep in ('&&', '||'):
-            chain = chain + guards_of(pl, self_text, pl.sep)
-        elif set(lead0) & {'if', 'elif'}:                # if CHECK; then kill ...
-            chain = chain + guards_of(pl, self_text, '&&')
+        first = prev not in ('&&', '||')                 # pl starts an and-or list
+        if first:
+            or_seen = False
+        if pl.sep == '&&':                               # what follows ran only if pl (and all before) succeeded
+            chain = chain + ([] if or_seen else guards_of(pl, self_text, '&&'))
+        elif pl.sep == '||':                             # what follows runs when anything before failed
+            chain = guards_of(pl, self_text, '||') if first else []
+            or_seen = True
+        elif first and set(lead0) & {'if', 'elif'}:      # if CHECK; then kill ...
+            chain = guards_of(pl, self_text, '&&')
         else:
             chain = []
+        prev = pl.sep
 
 
 DENY_FIX = (
@@ -1469,6 +1490,16 @@ CASES = [
     ('allow', """ps aux | awk '$11 == "node" && /server.js/ {print $2}' | xargs kill"""),
     ('allow', """p=$(ps -eo pid,args | awk '$2=="node" && /(crash|capture).mjs/ {print $1; exit}'); [ -n "$p" ] && tail --pid=$p -f /dev/null"""),
     ('allow', """ps -eo pid,args | awk "/[${n:0:1}]${n:1}\\.sh/ && !/awk/ {print \\$1}" | xargs kill"""),
+    # review round 3 (PR #3)
+    ('deny', "pgrep -af worker.py | grep '^[0-9]' | awk '{print $1}' | xargs kill"),
+    ('deny', "ps -eo pid,args | grep '^ *[0-9]' | grep worker.py | awk '{print $1}' | xargs kill"),
+    ('deny', "ps -eo pid,args | grep -v '^ *[0-9]' | grep worker.py | awk '{print $1}' | xargs kill"),   # the PID column is unknown: kept
+    ('deny', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep -q '^python' && echo python || kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do ps -p "$p" -o args= | grep -q '^python' && kill "$p" || echo skip; done"""),
+    ('deny', """for p in $(pgrep -f worker.py); do echo "$p" || ps -p "$p" -o args= | grep -q '^python' && kill "$p"; done"""),
+    ('deny', "ps -p 999999999 -eo pid,args | grep worker.py | awk '{print $1}' | xargs kill"),
+    ('allow', "ps -p 1234 -o pid,args | grep worker.py | awk '{print $1}' | xargs kill"),
+    ('deny', "ps -N -p 1234 -o pid,args | grep worker.py | awk '{print $1}' | xargs kill"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
