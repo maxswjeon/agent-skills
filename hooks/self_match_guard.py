@@ -923,12 +923,23 @@ GREP_LONG_ARG = {'max-count', 'after-context', 'before-context', 'context', 'lab
                  'directories', 'binary-files', 'include', 'exclude', 'exclude-dir', 'group-separator'}
 
 
+class KeepAll:
+    """A grep that prints context lines (-A, -B, -C, -NUM): rows that do not match pass too."""
+    invert, rx = False, None
+
+    def keeps(self, text):
+        return True
+
+
+KEEP_ALL = KeepAll()
+
+
 def grep_filters(name, args):
     """[Filter] for a grep stage; None when it filters nothing we can read (an inverted unknown
     pattern), 'unknown' for a positive pattern known only at run time, 'noself' for grep -v $$."""
     dialect = {'egrep': 'ere', 'fgrep': 'fixed'}.get(name, 'bre')
     icase = inv = word = line = False
-    pats, ops, j, fromfile = [], [], 0, False
+    pats, ops, j, fromfile, context = [], [], 0, False, False
     while j < len(args):
         a = args[j]
         if a == '--':
@@ -936,6 +947,8 @@ def grep_filters(name, args):
             break
         if a.startswith('--'):
             nm, eq, val = a[2:].partition('=')
+            if nm in ('context', 'after-context', 'before-context'):
+                context = True
             if nm in ('extended-regexp', 'perl-regexp'):
                 dialect = 'ere'
             elif nm == 'fixed-strings':
@@ -962,6 +975,10 @@ def grep_filters(name, args):
                 j += 1
             j += 1
             continue
+        if a.startswith('-') and a[1:].isdigit():       # grep -5: five lines of context
+            context = True
+            j += 1
+            continue
         if a.startswith('-') and len(a) > 1 and not a[1:].isdigit():
             body = a[1:]
             for q, ch in enumerate(body):
@@ -980,6 +997,7 @@ def grep_filters(name, args):
                 elif ch == 'x':
                     line = True
                 elif ch in 'efmABCdD':
+                    context = context or ch in 'ABC'
                     val = body[q + 1:]
                     if not val:
                         j += 1
@@ -993,6 +1011,8 @@ def grep_filters(name, args):
             continue
         ops.append(a)
         j += 1
+    if context:
+        return [KEEP_ALL]                                # context rows are not filtered
     if not pats and not fromfile:
         if not ops:
             return None
@@ -1268,6 +1288,28 @@ def is_peer(label):
     return label.startswith('`')
 
 
+class Ctx:
+    """One shell: the variables it exports, and those exported to it by its parent shell."""
+    def __init__(self, parent=None, inherited=()):
+        self.parent, self.inherited, self.exported = parent, set(inherited), set()
+
+    def passes(self):
+        return self.exported | self.inherited
+
+
+def sees(kctx, hctx, var):
+    """True when $var in shell kctx is the variable a lookup in shell hctx filled: the same
+    shell, or a child shell it was exported to."""
+    c = kctx
+    while c is not None:
+        if c is hctx:
+            return True
+        if var not in c.inherited:
+            return False
+        c = c.parent
+    return False
+
+
 class Killer:
     """A kill command, and the guards an && chain or if puts before it:
     ('self', var, shell command line) for [ "$var" != "$$" ], which spares only the shell whose
@@ -1290,7 +1332,7 @@ class Scan:
             return 'warn'
         var = h.how[4:]
         ref = re.compile(r'\$\{?%s\b' % re.escape(var))
-        kills = [k for k in self.killers if ref.search(k.text) and k.ctx is h.ctx]   # the same shell's $var
+        kills = [k for k in self.killers if ref.search(k.text) and sees(k.ctx, h.ctx, var)]
         if not kills:
             return 'warn'
         for k in kills:
@@ -1400,8 +1442,8 @@ def guards_of(pl, self_text, sep):
                 if m:
                     var = m.group(1)
                     break
-        elif n0 is not None:
-            for w in pl[0].words + pl[0].redirs:
+        elif n0 == 'tr' and pl[0].words[i0 + 1:i0 + 3] in (['\\0', ' '], ['\\000', ' ']):
+            for w in pl[0].words + pl[0].redirs:         # NULs to spaces: the command line, one line
                 m = PROC_CMDLINE.search(w)
                 if m:
                     var = m.group(1)
@@ -1623,7 +1665,7 @@ def analyze(text, targets, scan, depth=0, sink=None, own=None, env=None, ctx=Non
         parsed = [(dict(env or {}, **e), parse(text, dict(env or {}, **e))) for e in literal_envs(pipelines)]
     except (ValueError, IndexError):
         return                                           # cannot follow it: allow
-    ctx = ctx if ctx is not None else object()          # this shell: its variables, its $$
+    ctx = ctx if ctx is not None else Ctx()             # this shell: its variables, its $$
     for env, pipelines in parsed or [(env, pipelines)]:  # one pass per reading of $NAME; worst wins
         analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx, subshell)
 
@@ -1676,6 +1718,9 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
             if name is None:
                 continue
             args, argv = cmd.words[idx + 1:], cmd.words[idx:]
+            prefix = {m.group(1) for m in (ASSIGN.match(w) for w in cmd.words[:idx]) if m}   # VAR=x cmd
+            if name == 'export' or (name in DECLARERS and any(a[:1] == '-' and 'x' in a for a in args)):
+                ctx.exported |= {m.group(1) for m in (re.match(r'([A-Za-z_]\w*)(=|$)', a) for a in args if a[:1] != '-') if m}
             if cmd.words[idx] in funcs and depth < 12:   # a function runs its body here, in this shell
                 analyze_parsed(funcs[cmd.words[idx]], full, scan, depth + 1, sink, None, env, ctx, subshell, funcs)
             if name in ('break', 'exit', 'return'):     # a way out of the loops around it
@@ -1696,11 +1741,11 @@ def analyze_parsed(pipelines, targets, scan, depth, sink, own, env, ctx=None, su
                     analyze(inner, [], scan, depth + 1, sink, line, env)
                 elif mode == 'same':                     # eval: this shell, its variables
                     analyze(inner, near, scan, depth + 1, sink, None, env, ctx, subshell)
-                else:
-                    analyze(inner, near, scan, depth + 1, sink, line, env)
+                else:                                    # a child shell: it sees what was exported
+                    analyze(inner, near, scan, depth + 1, sink, line, env, Ctx(ctx, ctx.passes() | prefix))
             for doc in cmd.docs:
                 if stdin_shell(name, args):
-                    analyze(doc, near + [' '.join(argv)], scan, depth + 1, sink, None, env)
+                    analyze(doc, near + [' '.join(argv)], scan, depth + 1, sink, None, env, Ctx(ctx, ctx.passes() | prefix))
                 elif name in ('ssh', 'autossh'):
                     remote = ssh_remote(args)
                     rw = remote.split() if remote else []
@@ -2023,6 +2068,15 @@ CASES = [
     ('deny', "echo $(( $(pkill -f worker.py) + 1 ))"),
     ('deny', 'echo "$(( $(pkill -f worker.py) + 1 ))"'),
     ('deny', "cat <<EOF\n$(( $(pkill -f worker.py) + 1 ))\nEOF"),
+    # review round 10 (PR #3)
+    ('deny', "ps -eo pid,args | grep -E -B 1000000 '^ *[0-9]+ (/[^ ]*/)?python3 .*worker.py' | awk '{print $1}' | xargs kill"),
+    ('deny', "ps -eo pid,args | grep -C2 '[w]orker.py' | awk '{print $1}' | xargs kill"),
+    ('deny', "ps -eo pid,args | grep -5 '[w]orker.py' | awk '{print $1}' | xargs kill"),
+    ('deny', """for p in $(pgrep -f worker.py); do tr '\\0' '\\n' < /proc/$p/cmdline | grep -qv bash && kill "$p"; done"""),
+    ('allow', """for p in $(pgrep -f worker.py); do tr '\\0' ' ' < /proc/$p/cmdline | grep -qv bash && kill "$p"; done"""),
+    ('deny', "export p=$(pgrep -f worker.py); bash -c 'kill $p'"),
+    ('deny', "p=$(pgrep -f worker.py) bash -c 'kill $p'"),
+    ('warn', "p=$(pgrep -f worker.py); bash -c 'kill $p'"),
     # from Claude Code transcripts (sanitized): shells that killed themselves, and safe forms
     ('deny', "pkill -9 -f scan_schema 2>/dev/null; echo stopped"),
     ('deny', 'pkill -f "until ! pgrep" ; true'),
