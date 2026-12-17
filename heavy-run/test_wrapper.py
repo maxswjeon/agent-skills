@@ -11,6 +11,8 @@ import time
 import unittest
 from pathlib import Path
 
+import guard
+from run_profiles import ALIASES, PROFILES
 from stats import summarize
 
 PACKAGE = Path(__file__).resolve().parent
@@ -28,7 +30,11 @@ class WrapperTest(unittest.TestCase):
         self.runtime = self.root / "runtime"
         self.runtime.mkdir()
         wrapper = (PACKAGE / "heavy-run").read_bytes()
-        for name in ("micro-run", "light-run", "medium-run", "heavy-run"):
+        lib = self.root / ".local/libexec/heavy-run"
+        lib.mkdir(parents=True)
+        for helper in ("run_profiles.py", "stats.py"):
+            shutil.copyfile(PACKAGE / helper, lib / helper)
+        for name in (*PROFILES, *ALIASES):
             path = self.bin / name
             path.write_bytes(wrapper)
             path.chmod(0o755)
@@ -52,12 +58,14 @@ class WrapperTest(unittest.TestCase):
         systemctl.write_text(
             "#!/bin/sh\n"
             "if [ -n \"${STUB_SYSTEMCTL_STATUS:-}\" ]; then exit \"$STUB_SYSTEMCTL_STATUS\"; fi\n"
-            "for unit do :; done\n"
-            "case \"|${ACTIVE_UNITS:-}|\" in *\"|$unit|\"*) exit 0;; *) exit 3;; esac\n"
+            "if [ -n \"${BAD_OUTPUT:-}\" ]; then echo invalid; exit 0; fi\n"
+            "for unit do\n"
+            "  case \"|${ACTIVE_UNITS:-}|\" in *\"|$unit|\"*) echo \"$unit loaded active running\";; esac\n"
+            "done\n"
         )
         systemctl.chmod(0o755)
         self.env = os.environ | {
-            "PATH": str(self.bin), "WRAPPER_ARGS": str(self.args),
+            "PATH": str(self.bin), "HOME": str(self.root), "WRAPPER_ARGS": str(self.args),
             "WRAPPER_STDIN": str(self.stdin), "WRAPPER_CALLS": str(self.calls),
             "XDG_RUNTIME_DIR": str(self.runtime),
         }
@@ -86,8 +94,12 @@ class WrapperTest(unittest.TestCase):
     def test_selects_independent_units_and_limits(self) -> None:
         for name, unit, limit in (
             ("micro-run", "micro-job.scope", "MemoryMax=256M"),
+            ("small-run", "light-job.scope", "MemoryMax=1G"),
             ("light-run", "light-job.scope", "MemoryMax=1G"),
             ("medium-run", "medium-job.scope", "MemoryMax=4G"),
+            ("large-run", "large-job.scope", "MemoryMax=8G"),
+            ("xlarge-run", "xlarge-job.scope", "MemoryMax=16G"),
+            ("2xlarge-run", "heavy-job.scope", "MemoryMax=24G"),
             ("heavy-run", "heavy-job.scope", "MemoryMax=24G"),
         ):
             with self.subTest(name=name):
@@ -107,6 +119,8 @@ class WrapperTest(unittest.TestCase):
              "micro-job-8.scope"),
             ("light-run", ["light-job.scope", "light-job-2.scope"], "light-job-3.scope"),
             ("medium-run", ["medium-job.scope"], "medium-job-2.scope"),
+            ("large-run", ["large-job.scope", "large-job-2.scope"], "large-job-3.scope"),
+            ("xlarge-run", ["xlarge-job.scope"], "xlarge-job-2.scope"),
             ("heavy-run", [], "heavy-job.scope"),
         )
         for name, active, expected in cases:
@@ -117,7 +131,9 @@ class WrapperTest(unittest.TestCase):
 
     def test_busy_tier_returns_75_without_running_command(self) -> None:
         cases = (("micro-run", "micro-job", 8), ("light-run", "light-job", 4),
-                 ("medium-run", "medium-job", 2), ("heavy-run", "heavy-job", 1))
+                 ("medium-run", "medium-job", 2), ("heavy-run", "heavy-job", 1),
+                 ("small-run", "light-job", 4), ("large-run", "large-job", 3),
+                 ("xlarge-run", "xlarge-job", 2), ("2xlarge-run", "heavy-job", 1))
         for name, base, count in cases:
             units = [f"{base}.scope", *(f"{base}-{n}.scope" for n in range(2, count + 1))]
             with self.subTest(name=name):
@@ -132,6 +148,56 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("상태를 확인하지 못했습니다", result.stderr)
         self.assertEqual(self.called_units(), [])
+        invalid = self.invoke("small-run", "true", extra_env={"BAD_OUTPUT": "1"})
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(self.called_units(), [])
+
+    def test_budget_includes_legacy_scopes_and_accepts_exact_fit(self) -> None:
+        active = ["heavy-job.scope", "large-job.scope", "medium-job.scope", "light-job.scope"]
+        env = {"ACTIVE_UNITS": "|".join(active)}
+        self.assertEqual(self.invoke("small-run", "true", extra_env=env).returncode, 0)
+        active.append("micro-job.scope")
+        result = self.invoke("light-run", "true", extra_env={"ACTIVE_UNITS": "|".join(active)})
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("38 GiB", result.stderr)
+        self.assertEqual(self.called_units(), ["light-job-2.scope"])
+        self.assertEqual(self.invoke("xlarge-run", "true",
+                         extra_env={"ACTIVE_UNITS": "heavy-job.scope"}).returncode, 75)
+
+    def test_cross_profile_race_and_release(self) -> None:
+        block = self.root / "waiting"
+        block.mkdir()
+        release = self.root / "release"
+        env = self.env | {"STUB_BLOCK_DIR": str(block), "STUB_RELEASE": str(release)}
+        # 24 + 16 exceeds 38. Neither invocation is visible to the systemctl stub.
+        jobs = [subprocess.Popen([self.bin / name, "true"], env=env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for name in ("2xlarge-run", "xlarge-run")]
+        try:
+            deadline = time.monotonic() + 5
+            while all(p.poll() is None for p in jobs) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(sum(p.poll() == 75 for p in jobs), 1)
+            self.assertEqual(len(self.called_units()), 1)
+            # A new slot that fits can still start while the winner runs.
+            self.assertEqual(self.invoke("large-run", "true").returncode, 0)
+            self.assertEqual(self.invoke("heavy-run", "true").returncode, 75)
+        finally:
+            release.touch()
+            for p in jobs:
+                p.communicate(timeout=5)
+        self.assertEqual(self.invoke("heavy-run", "true").returncode, 0)
+
+    def test_profile_listing_and_guard_agree(self) -> None:
+        result = self.invoke("medium-run", "--profiles")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(set(guard.WRAPPERS), {*PROFILES, *ALIASES})
+        for name, scope in guard.WRAPPERS.items():
+            canonical = ALIASES.get(name, name)
+            self.assertIn(name, result.stdout)
+            self.assertEqual(guard.RUNNERS[scope], canonical)
+            self.assertEqual(guard.LIMITS[scope].removesuffix("iB").replace(" ", ""), PROFILES[canonical].limit)
+        self.assertEqual(self.called_units(), [])
 
     def test_command_status_75_is_not_retried_in_another_slot(self) -> None:
         result = self.invoke("light-run", "false", status=75)
@@ -144,12 +210,12 @@ class WrapperTest(unittest.TestCase):
         release = self.root / "release"
         env = self.env | {"STUB_BLOCK_DIR": str(block), "STUB_RELEASE": str(release)}
         processes = [subprocess.Popen(
-            [str(self.bin / "light-run"), "true"], env=env, text=True,
+            [str(self.bin / name), "true"], env=env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) for _ in range(5)]
+        ) for name in ("small-run", "light-run", "light-run", "small-run", "small-run")]
         try:
             deadline = time.monotonic() + 5
-            while len(list(block.iterdir())) < 4 and time.monotonic() < deadline:
+            while (len(list(block.iterdir())) < 4 or all(p.poll() is None for p in processes)) and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(len(list(block.iterdir())), 4)
             busy = next(process for process in processes if process.poll() is not None)
@@ -199,7 +265,7 @@ class WrapperTest(unittest.TestCase):
             [str(path), "true"], env=self.env, text=True, capture_output=True, check=False,
         )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("micro-run, light-run, medium-run, or heavy-run", result.stderr)
+        self.assertIn("micro-run, small-run, medium-run, large-run, xlarge-run, 2xlarge-run", result.stderr)
 
     def test_stats_aggregate_only_expected_numbered_units(self) -> None:
         base = {"USER_UNIT": "light-job.scope", "USER_INVOCATION_ID": "private", "MESSAGE": "private"}
@@ -216,12 +282,16 @@ class WrapperTest(unittest.TestCase):
         report = summarize(map(json.dumps, events))
         self.assertNotIn("private", json.dumps(report))
         self.assertEqual(report["light-job.scope"], {
+            "profile": "small-run",
             "starts_reported": 2, "peaks_reported": 2, "max_peak_bytes": 8192,
             "p95_peak_bytes": 8192, "oom_kills_reported": 1,
         })
         self.assertIsNone(report["heavy-job.scope"]["max_peak_bytes"])
         self.assertIsNone(report["micro-job.scope"]["max_peak_bytes"])
         self.assertIsNone(report["medium-job.scope"]["max_peak_bytes"])
+        self.assertEqual(report["heavy-job.scope"]["profile"], "2xlarge-run")
+        self.assertEqual(report["xlarge-job.scope"]["profile"], "xlarge-run")
+        self.assertEqual(report["large-job.scope"]["profile"], "large-run")
 
 
 if __name__ == "__main__":

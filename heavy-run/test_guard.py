@@ -56,6 +56,7 @@ DENY = [
 ]
 
 PASS = [
+    '"$HOME/.local/bin/2xlarge-run" uv run python process.py',
     '"$HOME/.local/bin/heavy-run" uv run python process.py',
     "~/.local/bin/heavy-run python3 train.py",
     "env A=x heavy-run bash -o pipefail -c 'python a.py | python b.py'",
@@ -118,10 +119,11 @@ class GuardTest(unittest.TestCase):
         result = json.loads(payload)["hookSpecificOutput"]
         self.assertEqual(result["hookEventName"], "PreToolUse")
         self.assertEqual(result["permissionDecision"], "deny")
-        self.assertIn("$HOME/.local/bin/heavy-run", result["permissionDecisionReason"])
+        self.assertIn("$HOME/.local/bin/2xlarge-run", result["permissionDecisionReason"])
         self.assertNotIn("secret-value", payload)
         self.assertNotIn("updatedInput", payload)
         self.assertEqual(self.run_hook("heavy-run python batch.py"), "")
+        self.assertEqual(self.run_hook("2xlarge-run python batch.py"), "")
         self.assertEqual(self.run_hook("python batch.py", tool="Read"), "")
         self.assertEqual(self.run_hook("python batch.py", event="PostToolUse"), "")
         self.assertEqual(self.run_hook(r"""python -c 'print("\q")'"""), "")

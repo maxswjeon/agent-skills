@@ -25,6 +25,7 @@ class InstallerTest(unittest.TestCase):
         self.package.mkdir()
         (self.package / "install.py").write_bytes((PACKAGE / "install.py").read_bytes())
         (self.package / "heavy-run").write_bytes(b"#!/bin/sh\nexec true\n")
+        (self.package / "run_profiles.py").write_bytes(b"#!/usr/bin/python3\n")
         (self.package / "guard.py").write_bytes(b"#!/usr/bin/python3\n")
         (self.package / "stats.py").write_bytes((PACKAGE / "stats.py").read_bytes())
         self.extra = self.home / ".claude-work"
@@ -55,10 +56,23 @@ class InstallerTest(unittest.TestCase):
 
     def test_install_check_idempotence_and_uninstall(self) -> None:
         self.run_installer()
-        for name in ("micro-run", "light-run", "medium-run", "heavy-run"):
+        runners = (
+            "micro-run",
+            "small-run",
+            "medium-run",
+            "large-run",
+            "xlarge-run",
+            "2xlarge-run",
+            "light-run",
+            "heavy-run",
+        )
+        for name in runners:
             target = self.home / ".local/bin" / name
             self.assertEqual(target.read_bytes(), (self.package / "heavy-run").read_bytes())
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+        helper = self.home / ".local/libexec/heavy-run/run_profiles.py"
+        self.assertEqual(helper.read_bytes(), (self.package / "run_profiles.py").read_bytes())
+        self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE((self.home / ".local/libexec/heavy-run/guard.py").stat().st_mode), 0o644)
         self.assertEqual((self.home / ".local/libexec/heavy-run/stats.py").read_bytes(), (PACKAGE / "stats.py").read_bytes())
         codex = self.home / ".codex/hooks.json"
@@ -71,14 +85,19 @@ class InstallerTest(unittest.TestCase):
         self.run_installer()
         self.assertEqual(snapshots, {path: path.read_bytes() for path in snapshots})
         self.run_installer("--check")
-        (self.home / ".local/bin/light-run").unlink()
-        self.assertNotEqual(self.run_installer("--check", check=False).returncode, 0)
-        self.run_installer()
+        for missing in (self.home / ".local/bin/xlarge-run", helper):
+            missing.unlink()
+            result = self.run_installer("--check", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"Missing or different: {missing}", result.stdout)
+            self.run_installer()
         self.run_installer("--uninstall")
         self.assertEqual(self.document(codex)["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "keep")
         self.assertFalse(self.document(claude)["hooks"]["PreToolUse"])
         self.assertTrue((self.home / ".local/bin/heavy-run").exists())
         self.assertTrue((self.home / ".local/bin/light-run").exists())
+        self.assertTrue((self.home / ".local/bin/2xlarge-run").exists())
+        self.assertTrue(helper.exists())
         self.assertTrue((self.home / ".local/libexec/heavy-run/guard.py").exists())
         self.assertNotEqual(self.run_installer("--check", check=False).returncode, 0)
         backup_dir = self.home / ".local/state/heavy-run"

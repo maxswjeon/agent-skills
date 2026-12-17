@@ -10,6 +10,16 @@ from pathlib import Path
 COMMAND = '/usr/bin/python3 -I "$HOME/.local/libexec/heavy-run/guard.py"'
 HOOK = {"type": "command", "command": COMMAND, "timeout": 5}
 GROUP = {"matcher": "Bash", "hooks": [HOOK]}
+RUNNERS = (
+    "micro-run",
+    "small-run",
+    "medium-run",
+    "large-run",
+    "xlarge-run",
+    "2xlarge-run",
+    "light-run",
+    "heavy-run",
+)
 
 
 def merge(document: dict, uninstall: bool) -> bool:
@@ -86,8 +96,8 @@ def main() -> int:
     try:
         if not args.uninstall:
             for name, dest, mode in (
-                *(("heavy-run", f".local/bin/{tier}-run", 0o755)
-                  for tier in ("micro", "light", "medium", "heavy")),
+                ("run_profiles.py", ".local/libexec/heavy-run/run_profiles.py", 0o644),
+                *(("heavy-run", f".local/bin/{runner}", 0o755) for runner in RUNNERS),
                 ("guard.py", ".local/libexec/heavy-run/guard.py", 0o644),
                 ("stats.py", ".local/libexec/heavy-run/stats.py", 0o644),
             ):

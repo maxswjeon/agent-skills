@@ -7,15 +7,23 @@ the appropriate systemd scope. Each limit includes the job's children.
 | --- | ---: | ---: | --- |
 | Direct | No extra limit | Existing agent scope | Small probes and focused tests |
 | `micro-run` | 8 | 256 MiB | Short, in-memory standard library transformations |
-| `light-run` | 4 | 1 GiB | Inline loops, local JSON transformations and single-file edits |
+| `small-run` | 4 | 1 GiB | Inline loops, local JSON transformations and single-file edits |
 | `medium-run` | 2 | 4 GiB | Directory scans, multiple reads, SQLite and known bounded scripts |
-| `heavy-run` | 1 | 24 GiB | Large data processing, models, builds and test suites |
+| `large-run` | 3 | 8 GiB | Reviewed jobs with a known working set below 8 GiB |
+| `xlarge-run` | 2 | 16 GiB | Reviewed jobs that need more than 8 GiB and fit in 16 GiB |
+| `2xlarge-run` | 1 | 24 GiB | Unknown inputs, models, full builds and large test suites |
 
-All 15 job scopes have zero swap. Their limits add up to 38 GiB. They do
-not reserve memory in advance. The host and parent slices may run out of
-memory before every job reaches its limit. The count applies across all the
-user's agent sessions. The first scope of each size is named, for example,
-`light-job.scope`, followed by `light-job-2.scope` through `light-job-4.scope`.
+The names describe local memory profiles. All jobs have zero swap. The sum
+of admitted job limits is capped at **38 GiB per user** across sessions. Each
+job counts at its full limit even while idle. This does not preallocate RAM.
+Other processes and parent limits can still cause memory pressure.
+For example, a 24 GiB job and an 8 GiB job leave 6 GiB for other jobs.
+A 16 GiB job must wait while a 24 GiB job is running.
+
+`light-run` remains an alias for `small-run`, and `heavy-run` for
+`2xlarge-run`. These pairs share the original `light-job` and `heavy-job`
+scope names, locks and statistics. Each profile's first scope is unnumbered,
+followed by `-2.scope`, `-3.scope` and so on up to its slot count.
 
 ## Install on a Linux host
 
@@ -28,8 +36,8 @@ Use a host with cgroup v2 memory controls, a working systemd user manager,
 /usr/bin/python3 -I install.py --check
 ```
 
-The installer copies the same wrapper to four names in `~/.local/bin/`.
-The filename selects the scope. The guard and
+The installer copies the same wrapper to six names and two aliases in `~/.local/bin/`.
+The filename selects the scope. The allocator, guard and
 accounting helper live in `~/.local/libexec/heavy-run/`. Reinstall after reviewing updates.
 It adds one Bash matcher to the user's Codex `hooks.json` and Claude
 `settings.json`, respecting `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Add
@@ -50,15 +58,18 @@ get no decision. Put the wrapper around the outer command once.
 
 ```sh
 "$HOME/.local/bin/micro-run" python -c 'import json; print(json.dumps([1,2]))'
-"$HOME/.local/bin/light-run" python -m json.tool config.json
+"$HOME/.local/bin/small-run" python -m json.tool config.json
 "$HOME/.local/bin/medium-run" python scan.py
-"$HOME/.local/bin/heavy-run" uv run python batch.py
-"$HOME/.local/bin/heavy-run" bash -o pipefail -c 'python make_data.py | python process.py'
+"$HOME/.local/bin/large-run" python prepare.py
+"$HOME/.local/bin/xlarge-run" python aggregate.py
+"$HOME/.local/bin/2xlarge-run" uv run python batch.py
+"$HOME/.local/bin/2xlarge-run" bash -o pipefail -c 'python make_data.py | python process.py'
 ```
 
-The wrapper checks each slot of its size before starting the command.
-If every slot is busy, it prints a diagnostic and exits with status 75.
-Wait for an opening in that tier. A child program can also return 75, so
+The wrapper checks outstanding slot locks and running systemd scopes under
+a short admission lock. It releases the admission lock before the job runs.
+If the profile is full or the shared budget is exhausted, it prints a diagnostic
+and exits with status 75. Wait for capacity. A child program can also return 75, so
 check the diagnostic before retrying. If the sandbox denies user bus access, request
 approval for the wrapped command. Check for partial writes after OOM before
 retrying. Reduce parallelism or batch size where possible. A failed job is
@@ -100,13 +111,15 @@ the check and execution. Only jobs inside the scope get the memory limit.
 
 Other short in-memory operations up to 4,096 source characters can use
 `micro-run`. Ordinary loops, single-file operations and longer inline Python
-up to 32,768 characters normally use `light-run`. Standard library directory
+up to 32,768 characters normally use `small-run`. Standard library directory
 scans, repeated file reads, archive work and SQLite queries typically use
-`medium-run`. Use `heavy-run` for large or unknown inputs, unbounded standard
+`medium-run`. Use `2xlarge-run` for large or unknown inputs, unbounded standard
 input, dynamic execution, data libraries and model loading. Python script
-files default to `heavy-run`. For a reviewed file that fits in 4 GiB the
-agent can explicitly use `medium-run python script.py`. The hook cannot
-inspect its contents. Select the larger tier when uncertain.
+files default to `2xlarge-run`. For a reviewed Python file with a known
+working set, explicitly invoke `medium-run`, `large-run` or `xlarge-run`
+followed by `python script.py`. The hook cannot inspect its contents.
+Keep headroom for child processes and file cache. Use the largest profile
+when uncertain. Full builds and large suites still require `2xlarge-run`.
 The hook checks smaller wrappers for recognizable larger tasks.
 The model chooses the wrapper up front. The hook can request a corrected
 command if it misses one.
@@ -114,11 +127,14 @@ command if it misses one.
 ## Inspect resource usage
 
 ```sh
-"$HOME/.local/bin/light-run" --stats
-"$HOME/.local/bin/heavy-run" --stats --since "30 days ago"
+"$HOME/.local/bin/small-run" --profiles
+"$HOME/.local/bin/small-run" --stats
+"$HOME/.local/bin/2xlarge-run" --stats --since "30 days ago"
 ```
 
-All four wrappers summarize all slots by tier from the current user's systemd
+Every wrapper lists the same profiles with `--profiles`. The `--stats` report
+keeps the original unit keys and identifies the canonical command in each
+`profile` field. It summarizes all slots by tier from the current user's systemd
 journal. The default window is seven days. The helper requests only unit
 names, invocation identifiers, results and peak memory, emits aggregate
 counts and bytes, and writes no log files. Some invocations have no peak

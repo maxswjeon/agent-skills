@@ -2,14 +2,16 @@
 import argparse
 import json
 import subprocess
+import sys
 from collections.abc import Iterable
+from pathlib import Path
 
-GROUPS = {
-    "micro-job.scope": ("micro-job.scope", *(f"micro-job-{n}.scope" for n in range(2, 9))),
-    "light-job.scope": ("light-job.scope", *(f"light-job-{n}.scope" for n in range(2, 5))),
-    "medium-job.scope": ("medium-job.scope", "medium-job-2.scope"),
-    "heavy-job.scope": ("heavy-job.scope",),
-}
+# Python -I excludes the helper directory from the module search path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_profiles import PROFILES
+
+GROUPS = {profile.units[0]: profile.units for profile in PROFILES.values()}
+NAMES = {profile.units[0]: name for name, profile in PROFILES.items()}
 UNIT_GROUP = {unit: group for group, units in GROUPS.items() for unit in units}
 FIELDS = "USER_UNIT,USER_INVOCATION_ID,JOB_RESULT,UNIT_RESULT,MEMORY_PEAK"
 
@@ -36,6 +38,7 @@ def summarize(lines: Iterable[str]) -> dict:
     for group in GROUPS:
         samples = sorted(peaks[group].values())
         report[group] = {
+            "profile": NAMES[group],
             "starts_reported": len(starts[group]),
             "peaks_reported": len(samples),
             "p95_peak_bytes": samples[(len(samples) * 95 - 1) // 100] if samples else None,

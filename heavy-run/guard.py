@@ -14,20 +14,37 @@ from pathlib import Path
 class Scope(IntEnum):
     DIRECT = 0
     MICRO = 1
-    LIGHT = 2
+    SMALL = 2
+    LIGHT = SMALL
     MEDIUM = 3
-    HEAVY = 4
+    LARGE = 4
+    XLARGE = 5
+    XXLARGE = 6
+    HEAVY = XXLARGE
 
 
 LIMITS = {
-    Scope.MICRO: "256 MiB", Scope.LIGHT: "1 GiB",
-    Scope.MEDIUM: "4 GiB", Scope.HEAVY: "24 GiB",
+    Scope.MICRO: "256 MiB",
+    Scope.SMALL: "1 GiB",
+    Scope.MEDIUM: "4 GiB",
+    Scope.LARGE: "8 GiB",
+    Scope.XLARGE: "16 GiB",
+    Scope.XXLARGE: "24 GiB",
 }
-WRAPPERS = {f"{scope.name.lower()}-run": scope for scope in LIMITS}
+RUNNERS = {
+    Scope.MICRO: "micro-run",
+    Scope.SMALL: "small-run",
+    Scope.MEDIUM: "medium-run",
+    Scope.LARGE: "large-run",
+    Scope.XLARGE: "xlarge-run",
+    Scope.XXLARGE: "2xlarge-run",
+}
+WRAPPERS = {name: scope for scope, name in RUNNERS.items()}
+WRAPPERS.update({"light-run": Scope.SMALL, "heavy-run": Scope.XXLARGE})
 
 
 def retry(scope: Scope) -> str:
-    runner = f"{scope.name.lower()}-run"
+    runner = RUNNERS[scope]
     return (
         f'This job needs a {LIMITS[scope]}, zero-swap scope. Use '
         f'"$HOME/.local/bin/{runner}" once before the outer command, replacing any '
@@ -549,11 +566,12 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
             return required_scope(command.stdin, depth + 1) if command.stdin else Scope.DIRECT
         if name in WRAPPERS:
             available = WRAPPERS[name]
-            if available == Scope.HEAVY:
+            if available == Scope.XXLARGE:
                 return Scope.DIRECT
-            # An explicit 4 GiB choice is suitable for a reviewed Python file
-            # of known size. Unknown files still default to 24 GiB unwrapped.
-            if (available == Scope.MEDIUM and args
+            # An explicit 4, 8 or 16 GiB choice is suitable for a reviewed
+            # Python file of known size. Unknown files still default to 24 GiB
+            # when they are not wrapped.
+            if (available in {Scope.MEDIUM, Scope.LARGE, Scope.XLARGE} and args
                     and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", os.path.basename(args[0]))):
                 files = args[1:]
                 while files and files[0] in {"-B", "-I", "-u", "-s", "-S"}:
