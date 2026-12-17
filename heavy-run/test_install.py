@@ -27,7 +27,8 @@ class InstallerTest(unittest.TestCase):
         (self.package / "heavy-run").write_bytes(b"#!/bin/sh\nexec true\n")
         (self.package / "run_profiles.py").write_bytes(b"#!/usr/bin/python3\n")
         (self.package / "guard.py").write_bytes(b"#!/usr/bin/python3\n")
-        (self.package / "measured_jobs.py").write_bytes((PACKAGE / "measured_jobs.py").read_bytes())
+        for helper in ("measured_jobs.py", "history.py", "capture.py"):
+            (self.package / helper).write_bytes((PACKAGE / helper).read_bytes())
         (self.package / "stats.py").write_bytes((PACKAGE / "stats.py").read_bytes())
         self.extra = self.home / ".claude-work"
         codex = self.home / ".codex/hooks.json"
@@ -87,7 +88,8 @@ class InstallerTest(unittest.TestCase):
         self.run_installer()
         self.assertEqual(snapshots, {path: path.read_bytes() for path in snapshots})
         self.run_installer("--check")
-        for missing in (self.home / ".local/bin/xlarge-run", helper, helper.with_name("measured_jobs.py")):
+        for missing in (self.home / ".local/bin/xlarge-run", helper, helper.with_name("measured_jobs.py"),
+                        helper.with_name("history.py"), helper.with_name("capture.py")):
             missing.unlink()
             result = self.run_installer("--check", check=False)
             self.assertNotEqual(result.returncode, 0)

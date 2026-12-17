@@ -1,0 +1,172 @@
+"""Conservative automatic-profile history tests using disposable homes."""
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import history
+
+KEY = "a" * 64
+OTHER = "b" * 64
+GIB = 1024**3
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        environment = patch.dict(os.environ, HOME=str(self.home))
+        environment.start()
+        self.addCleanup(environment.stop)
+        clock = patch("history.time.time", return_value=2_000_000_000)
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
+
+    def complete(
+        self, peak: int, outcome: str = "ok", status: int = 0,
+        key: str = KEY, runner: str = "2xlarge-run",
+    ) -> int:
+        row = history.begin(key, runner)
+        history.finish(row, peak, status, outcome)
+        return row
+
+    def test_missing_history_is_read_only_and_conservative(self) -> None:
+        path = self.home / ".local/state/heavy-run/usage.sqlite3"
+        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        self.assertEqual(history.summary(KEY, "medium-run"), {
+            "runner": "medium-run", "baseline": "medium-run", "samples": 0,
+            "successes": 0, "consecutive_successes": 0, "peak_bytes": None,
+            "last_outcome": None,
+        })
+        self.assertFalse(path.exists())
+
+    def test_three_successes_unlock_profile_with_headroom(self) -> None:
+        for count, peak in enumerate((2 * GIB, 2 * GIB, 3 * GIB), 1):
+            self.complete(peak)
+            expected = "medium-run" if count == 3 else "2xlarge-run"
+            self.assertEqual(history.recommend(KEY, None), expected)
+        report = history.summary(KEY, None)
+        self.assertEqual(report["peak_bytes"], 3 * GIB)
+        self.assertEqual(report["consecutive_successes"], 3)
+
+    def test_baseline_is_a_floor_and_high_peak_raises_immediately(self) -> None:
+        self.assertEqual(history.recommend(KEY, "medium-run"), "medium-run")
+        self.complete(5 * GIB)
+        self.assertEqual(history.recommend(KEY, "medium-run"), "large-run")
+        self.complete(7 * GIB)
+        self.assertEqual(history.recommend(KEY, "large-run"), "xlarge-run")
+        self.complete(13 * GIB)
+        self.assertEqual(history.recommend(KEY, "medium-run"), "2xlarge-run")
+        for _ in range(3):
+            self.complete(2 * GIB, key=OTHER)
+        self.assertEqual(history.recommend(OTHER, "large-run"), "large-run")
+
+    def test_failure_pressure_oom_pending_and_missing_peak_reset_learning(self) -> None:
+        for _ in range(3):
+            self.complete(2 * GIB)
+        self.assertEqual(history.recommend(KEY, None), "medium-run")
+        self.complete(2 * GIB, "failed", 1)
+        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        self.complete(5 * GIB)
+        self.assertEqual(history.recommend(KEY, "medium-run"), "2xlarge-run")
+        for _ in range(2):
+            self.complete(2 * GIB)
+        self.assertEqual(history.recommend(KEY, None), "large-run")
+        self.complete(3 * GIB, "pressure")
+        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        self.complete(3 * GIB, "oom", 137)
+        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        pending = history.begin(KEY, "2xlarge-run")
+        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        history.finish(pending, None, 1, "incomplete")
+        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+
+    def test_running_peer_does_not_look_like_a_killed_observer(self) -> None:
+        for _ in range(3):
+            self.complete(GIB)
+        row = history.begin(KEY, "medium-run")
+        self.assertEqual(history.recommend(KEY, None), "medium-run")
+        with patch("history._observer", return_value=None):
+            self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        history.finish(row, 4 * GIB, 0, "ok")
+        self.assertEqual(history.recommend(KEY, None), "large-run")
+
+    def test_retention_and_bounded_rows(self) -> None:
+        self.complete(20 * GIB)
+        self.now.return_value += history.RETENTION + 1
+        for _ in range(3):
+            self.complete(2 * GIB)
+        self.assertEqual(history.recommend(KEY, None), "medium-run")
+        connection = sqlite3.connect(self.home / ".local/state/heavy-run/usage.sqlite3")
+        self.assertEqual(connection.execute("SELECT count(*) FROM runs").fetchone()[0], 3)
+        connection.close()
+
+        with patch("history.MAX_ROWS", 10):
+            for _ in range(12):
+                self.complete(2 * GIB, key=OTHER)
+        connection = sqlite3.connect(self.home / ".local/state/heavy-run/usage.sqlite3")
+        self.assertEqual(connection.execute("SELECT count(*) FROM runs").fetchone()[0], 10)
+        connection.close()
+
+    def test_concurrent_writers_are_unique_and_private(self) -> None:
+        def record(_: int) -> int:
+            row = history.begin(KEY, "2xlarge-run")
+            history.finish(row, 2 * GIB, 0, "ok")
+            return row
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(record, range(32)))
+        self.assertEqual(len(set(rows)), 32)
+        path = self.home / ".local/state/heavy-run/usage.sqlite3"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(history.summary(KEY, None)["samples"], 32)
+
+    def test_validation_and_single_completion(self) -> None:
+        for key in ("raw command", "A" * 64, "a" * 63):
+            with self.assertRaises(ValueError):
+                history.recommend(key, None)
+        with self.assertRaises(ValueError):
+            history.begin(KEY, "small-run")
+        row = history.begin(KEY, "2xlarge-run")
+        with self.assertRaises(ValueError):
+            history.finish(row, None, 0, "ok")
+        history.finish(row, None, 1, "incomplete")
+        with self.assertRaises(ValueError):
+            history.finish(row, 1, 0, "ok")
+
+    def test_insecure_or_broken_storage_fails_closed(self) -> None:
+        self.complete(2 * GIB)
+        path = self.home / ".local/state/heavy-run/usage.sqlite3"
+        path.chmod(0o644)
+        with self.assertRaises(OSError):
+            history.recommend(KEY, None)
+        path.chmod(0o600)
+        path.write_bytes(b"not sqlite")
+        with self.assertRaises(sqlite3.DatabaseError):
+            history.recommend(KEY, None)
+
+    def test_symlink_database_and_directory_are_rejected(self) -> None:
+        state = self.home / ".local/state/heavy-run"
+        state.parent.mkdir(parents=True)
+        target = self.home / "elsewhere"
+        target.mkdir()
+        state.symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            history.begin(KEY, "2xlarge-run")
+        state.unlink()
+        state.mkdir(mode=0o700)
+        database = state / "usage.sqlite3"
+        database.symlink_to(self.home / "outside.sqlite3")
+        with self.assertRaises(OSError):
+            history.begin(KEY, "2xlarge-run")
+
+
+if __name__ == "__main__":
+    unittest.main()

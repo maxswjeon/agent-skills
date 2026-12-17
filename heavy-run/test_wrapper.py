@@ -33,7 +33,7 @@ class WrapperTest(unittest.TestCase):
         wrapper = (PACKAGE / "heavy-run").read_bytes()
         lib = self.root / ".local/libexec/heavy-run"
         lib.mkdir(parents=True)
-        for helper in ("run_profiles.py", "stats.py", "measured_jobs.py"):
+        for helper in ("run_profiles.py", "stats.py", "measured_jobs.py", "history.py", "capture.py"):
             shutil.copyfile(PACKAGE / helper, lib / helper)
         for name in (*PROFILES, *ALIASES, "auto-run"):
             path = self.bin / name

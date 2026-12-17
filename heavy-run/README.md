@@ -93,6 +93,7 @@ without reserving a slot or running the command with `--resolve`.
 
 ```sh
 auto-run --resolve pnpm --filter @example/ui test --maxWorkers=2
+auto-run --explain pnpm --filter @example/ui test --maxWorkers=2
 auto-run pnpm --filter @example/ui test --maxWorkers=2
 ```
 
@@ -108,6 +109,9 @@ nonempty files that must exist, such as generated sources.
   "version": 1,
   "projects": [{
     "root": "/home/user/projects/example",
+    "learn": {
+      "pnpm": ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "packages/*/package.json"]
+    },
     "jobs": [{
       "argv": ["pnpm", "--filter", "@example/ui", "test", "--maxWorkers=2"],
       "runner": "medium-run",
@@ -131,8 +135,8 @@ For a single matching pnpm, Cargo or Python job the hook adds `auto-run`
 before the command. A literal `cd /absolute/path &&` may precede it. Quote
 marks around literal arguments are fine. A measured `python -m pytest`
 also accepts the checkout's executable `.venv/bin/python`. Worker counts
-and other arguments are preserved. Extra flags, redirection, pipelines
-and other command combinations receive ordinary checks. Explicit wrappers
+and other arguments are preserved. Extra flags have separate histories.
+Redirection, pipelines and other compound commands receive ordinary checks. Explicit wrappers
 at or above the measured size stay in place.
 
 [Codex](https://developers.openai.com/codex/hooks/) requires an `allow`
@@ -143,6 +147,50 @@ receives the changed input without an approval decision. Command-based
 permission rules can see the wrapper as the executable. In Claude auto
 mode or when client metadata is ambiguous, the hook requires a wrapped
 retry. Use `auto-run` on the first call to avoid a retry.
+
+### Learn from local runs
+
+The optional `learn` object enables recording per checkout family. Use
+`pnpm` for build and test scripts, `cargo` for Cargo build and test, and
+`pytest` for pytest, including `python -m pytest` and `uv run pytest`.
+Use an empty `jobs` array to start without any manually measured baselines.
+Each family lists its manifests and lockfiles relative to the root. For
+Cargo include `Cargo.toml`, `Cargo.lock` and any member manifests. For
+pytest include `pyproject.toml` and the dependency lockfile. The single
+directory wildcard in `packages/*/package.json` scans one level. Inputs
+are bounded to 32 patterns, 128 entries per directory, 128 files, 2 MiB
+per file and 8 MiB total. Keep these on local storage.
+
+The history key hashes the verified repository root, exact arguments,
+manifest contents and selected environment settings affecting workers or
+runtime memory. Linked worktrees can share matching measurements. Changing
+the command or fingerprint starts a new sample series. A matching manual
+profile remains the starting size and minimum. Ordinary source changes,
+cache state and untracked inputs may still change actual memory use.
+
+* New commands use 24 GiB until three consecutive successful measurements.
+  Use the largest successful peak from the last 30 days. Select the smallest
+  profile leaving at least 25 percent of its capacity free, up to 24 GiB.
+  Peaks up to 3, 6 and 12 GiB select 4, 8 and 16 GiB respectively.
+* An unexpectedly high successful peak can raise a baseline immediately.
+  Failures, memory-limit events, OOM and incomplete samples select 24 GiB
+  until three fresh successes. The launcher never retries a command.
+* `auto-run` and explicit wrappers from 4 GiB upward record eligible jobs.
+  Manually selected profiles keep their limits. The observer runs inside
+  the scope, starts the command once and reads `memory.peak` and
+  `memory.events` after it exits. A surviving subprocess makes the sample
+  incomplete. If the whole scope dies, its unfinished row counts as
+  incomplete once the observer is gone. Live peers are ignored.
+* `--explain` reports the recommendation, starting profile, sample counts,
+  maximum successful peak in bytes and last outcome without starting the job.
+  `--stats` remains a separate systemd journal summary.
+
+The private SQLite file `~/.local/state/heavy-run/usage.sqlite3` stores
+only a digest, profile, timestamps, peak, exit status and outcome. Pending
+rows include the observer's process identity. No command text, paths,
+environment values or output are stored in this database. New runs prune
+records older than 30 days and keep at most 10,000 rows. Remove `learn`
+from a project to disable its recording and use its manual profiles only.
 
 ## Small inline Python tasks
 
@@ -206,7 +254,7 @@ records and window boundaries can affect both counts.
 ## Test or remove
 
 ```sh
-/usr/bin/python3 -m unittest -v test_guard.py test_inline.py test_light.py test_install.py test_wrapper.py test_measured.py
+/usr/bin/python3 -m unittest -v test_guard.py test_inline.py test_light.py test_install.py test_wrapper.py test_measured.py test_capture.py test_history.py
 /usr/bin/python3 -I install.py --uninstall
 ```
 

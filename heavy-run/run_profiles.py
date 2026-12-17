@@ -1,6 +1,8 @@
 """Allocate one systemd scope, sharing memory and slot accounting across aliases."""
 import fcntl
+import json
 import os
+import sqlite3
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -92,20 +94,33 @@ def reserve(program: str, profile: Profile) -> str | None:
 
 def main(program: str, args: list[str]) -> int:
     name = ALIASES.get(program, program)
-    if name == "auto-run":
-        from measured_jobs import measured_runner
+    auto = name == "auto-run"
+    query = args[0] if auto and args and args[0] in ("--resolve", "--explain") else None
+    if query:
+        args = args[1:]
+    if auto and (not args or args[0] == "--help"):
+        print("auto-run [--resolve | --explain] COMMAND [ARG ...]")
+        print("Preview the selected profile with --resolve or its memory history with --explain.")
+        return 0 if args else 2
+    job = None
+    if auto or (name in PROFILES and PROFILES[name].mib >= 4096):
+        from measured_jobs import select_job
 
-        explain = args[:1] == ["--resolve"]
-        if explain:
-            args = args[1:]
-        if not args or args[0] == "--help":
-            print("auto-run [--resolve] COMMAND [ARG ...]")
-            print("Use a measured profile or fall back to 2xlarge-run. --resolve only prints the name.")
-            return 0 if args else 2
-        name = measured_runner(args, os.getcwd()) or "2xlarge-run"
-        if explain:
-            print(name)
-            return 0
+        job = select_job(args, os.getcwd())
+    if auto:
+        name = job.runner if job else "2xlarge-run"
+    if query == "--resolve":
+        print(name)
+        return 0
+    if query == "--explain":
+        from history import summary
+
+        try:
+            details = summary(job.key, job.baseline) if job and job.key else {"runner": name}
+        except (OSError, ValueError, sqlite3.Error):
+            details = {"runner": "2xlarge-run"}
+        print(json.dumps({"learning": bool(job and job.key), **details}, indent=2))
+        return 0
     if name not in PROFILES:
         print(f"{program}: invoke as {', '.join(PROFILES)}", file=sys.stderr)
         return 2
@@ -134,6 +149,11 @@ def main(program: str, args: list[str]) -> int:
         return 1
     if unit is None:
         return 75
+    if job and job.key:
+        # Only admitted jobs get a pending row. The observer must live in the
+        # scope so memory.peak remains readable even for very short commands.
+        observer = str(Path(__file__).with_name("capture.py"))
+        args = ["/usr/bin/python3", "-I", observer, job.key, name, unit, *args]
     os.execvp("systemd-run", [
         "systemd-run", "--user", "--scope", "--slice-inherit", "--collect",
         f"--unit={unit}", "--expand-environment=no", "-p", f"MemoryMax={profile.limit}",

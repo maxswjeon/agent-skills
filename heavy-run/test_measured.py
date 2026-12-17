@@ -10,7 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import guard
-from measured_jobs import measured_runner
+import history
+from measured_jobs import family, measured_runner, select_job
 
 BUILD = "pnpm --filter @example/ui build"
 TEST = "pnpm --filter @example/ui test --maxWorkers=2"
@@ -46,6 +47,74 @@ class MeasuredTest(unittest.TestCase):
         project = {"root": str(self.root), "jobs": self.jobs}
         self.config.write_text(json.dumps({"version": 1, "projects": [project]}))
         self.config.chmod(0o600)
+
+    def enable_learning(self) -> Path:
+        manifest = self.root / "packages/app/package.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes(b"{}")
+        policy = json.loads(self.config.read_bytes())
+        policy["projects"][0]["learn"] = {
+            "pnpm": ["manifest", "packages/*/package.json"], "cargo": ["manifest"], "pytest": ["manifest"]
+        }
+        self.config.write_text(json.dumps(policy))
+        return manifest
+
+    def key(self, cmd: str) -> str:
+        job = select_job(cmd.split(), str(self.root))
+        assert job and job.key
+        return job.key
+
+    def test_new_suite_learns_and_separates_different_inputs(self) -> None:
+        package = self.enable_learning()
+        cmd = "pnpm --filter @example/ui test --maxWorkers=3"
+        key = self.key(cmd)
+        self.assertEqual(self.hook(cmd, CODEX)["updatedInput"]["command"], f"{guard.AUTO} {cmd}")
+        self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        for _ in range(3):
+            history.finish(history.begin(key, "2xlarge-run"), 2**30, 0, "ok")
+        self.assertEqual(self.scope(cmd), guard.Scope.MEDIUM)
+        self.assertEqual(self.hook("medium-run " + cmd, CLAUDE), {})
+        self.assertEqual(self.scope(cmd + " --coverage"), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd[:-1] + "4"), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd + " | tee out"), guard.Scope.HEAVY)
+        with patch.dict(os.environ, NODE_OPTIONS="--max-old-space-size=5000"):
+            self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        package.write_bytes(b"changed")
+        self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        package.write_bytes(b"{}")
+        self.assertEqual(self.scope(cmd), guard.Scope.MEDIUM)
+        self.manifest.write_bytes(b"changed")
+        self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        raw = (self.home / ".local/state/heavy-run/usage.sqlite3").read_bytes()
+        self.assertNotIn(b"@example", raw)
+        self.assertNotIn(os.fsencode(self.root), raw)
+
+    def test_existing_budget_grows_after_pressure_and_new_dependencies_reset_it(self) -> None:
+        self.enable_learning()
+        key = self.key(BUILD)
+        self.assertEqual(self.scope(BUILD), guard.Scope.MEDIUM)
+        history.finish(history.begin(key, "medium-run"), 3500 * 1024**2, 0, "ok")
+        self.assertEqual(self.scope(BUILD), guard.Scope.LARGE)
+        self.assertIn("/large-run", self.hook("medium-run " + BUILD, CODEX)["permissionDecisionReason"])
+        history.finish(history.begin(key, "large-run"), 8 * 1024**3, 0, "pressure")
+        self.assertEqual(self.scope(BUILD), guard.Scope.HEAVY)
+        self.manifest.write_bytes(b"new version")
+        self.assertNotEqual(self.key(BUILD), key)
+        self.assertEqual(self.scope(BUILD), guard.Scope.HEAVY)
+
+    def test_supported_suites_and_exclusions(self) -> None:
+        self.enable_learning()
+        for cmd in ("pnpm -r build", "pnpm -F @example/ui run test", "pnpm test:coverage",
+                    "pnpm --filter=@example/ui test", "cargo test --workspace", "cargo build --release",
+                    "pytest", "pytest -q", "python3 -m pytest", "uv run pytest", "uv run python -m pytest"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.key(cmd))
+                self.assertIn("updatedInput", self.hook(cmd, CODEX))
+        for cmd in ("python script.py", "python -c print(1)", "pnpm test --watch", "cargo fmt",
+                    "uv run python model.py", "sh -c pytest", "cargo build --manifest-path other"):
+            self.assertIsNone(family(cmd.split()))
+        self.assertEqual(self.hook("pytest tests/test_sample.py", CODEX), {})
+        self.assertIsNone(select_job(["pnpm", "build"], str(self.home)))
 
     def scope(self, cmd: str, root: Path | None = None) -> guard.Scope:
         return guard.required_scope(cmd, cwd=str(root or self.root))

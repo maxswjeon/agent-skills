@@ -97,6 +97,8 @@ def main() -> int:
     try:
         if not args.uninstall:
             for name, dest, mode in (
+                ("history.py", ".local/libexec/heavy-run/history.py", 0o644),
+                ("capture.py", ".local/libexec/heavy-run/capture.py", 0o644),
                 ("measured_jobs.py", ".local/libexec/heavy-run/measured_jobs.py", 0o644),
                 ("run_profiles.py", ".local/libexec/heavy-run/run_profiles.py", 0o644),
                 *(("heavy-run", f".local/bin/{runner}", 0o755) for runner in RUNNERS),

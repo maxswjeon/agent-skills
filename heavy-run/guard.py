@@ -654,8 +654,8 @@ def default_scope(source: str, depth: int, cwd: str | None) -> Scope:
 SIMPLE_JOB = re.compile(
     r"""[ \t]*(?P<cd>cd[ \t]+(?:--[ \t]+)?(?P<dir>/[\w./@+-]+)[ \t]*&&[ \t]*)?"""
     r"""(?:(?P<wrapper>(?:"\$HOME/\.local/bin/[\w-]+-run"|[\w./~-]+-run))[ \t]+)?"""
-    r"""(?P<job>(?:pnpm|python|(?:\./)?\.venv/bin/python|cargo)"""
-    r"""(?:[ \t]+(?:[\w@./=+-]+|'[\w@./=+-]+'|"[\w@./=+-]+"))+)[ \t]*"""
+    r"""(?P<job>(?:pnpm|python3?|(?:\./)?\.venv/bin/python|cargo|pytest|uv)"""
+    r"""(?:[ \t]+(?:[\w@./=+:-]+|'[\w@./=+:-]+'|"[\w@./=+:-]+"))*)[ \t]*"""
 )
 AUTO = '"$HOME/.local/bin/auto-run"'
 
@@ -666,7 +666,7 @@ def classify(source: str, depth: int, cwd: str | None) -> tuple[Scope, str | Non
         wrapper = os.path.basename((match["wrapper"] or "").strip('"'))
         job = match["job"]
         args = [arg.strip("'\"") for arg in job.split()]
-        if (not wrapper or wrapper in WRAPPERS) and {"build", "test", "pytest"}.intersection(args):
+        if (not wrapper or wrapper in WRAPPERS) and command_scope(Command(args), 0) == Scope.HEAVY:
             from measured_jobs import measured_runner
 
             runner = measured_runner(args, match["dir"] or cwd)

@@ -2,7 +2,10 @@
 import hashlib
 import json
 import os
+import re
+import sqlite3
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -54,15 +57,92 @@ def matches(job: dict, cwd: Path) -> bool:
     return True
 
 
-def measured_runner(args: list[str], cwd: str | None) -> str | None:
+@dataclass(frozen=True)
+class Selection:
+    runner: str
+    key: str | None = None
+    baseline: str | None = None
+
+
+def family(args: list[str]) -> str | None:
+    """Accept foreground builds and test suites with literal arguments."""
+    if (not args or len(args) > 128 or any(not re.fullmatch(r"[\w@./=+:-]{1,512}", a) for a in args)
+            or any(a.split("=")[0] in {"--help", "-h", "--version", "--watch", "--watchAll",
+                                       "--manifest-path", "--dir", "-C", "--cwd"} for a in args)):
+        return None
+    if args[0] == "pnpm":
+        tail = args[1:]
+        if tail[:1] in (["--filter"], ["-F"]):
+            tail = tail[2:]
+        elif tail and (tail[0].startswith("--filter=")
+                       or tail[0] in ("-r", "-w", "--recursive", "--workspace-root")):
+            tail = tail[1:]
+        if tail[:1] == ["run"]:
+            tail = tail[1:]
+        if tail and re.fullmatch(r"(build|test)(:[\w:-]+)?", tail[0]):
+            return "pnpm"
+    if args[0] == "cargo" and args[1:2] in (["build"], ["test"]):
+        return "cargo"
+    python = args[2:] if args[:2] == ["uv", "run"] else args
+    if python[:1] == ["pytest"] or (python[1:3] == ["-m", "pytest"] and python[0] in
+                                     {"python", "python3", ".venv/bin/python", "./.venv/bin/python"}):
+        return "pytest"
+    return None
+
+
+def inputs(cwd: Path, patterns: list[str]) -> list[Path]:
+    """Expand only a single directory level, with bounded work in the hook."""
+    if not isinstance(patterns, list) or not 1 <= len(patterns) <= 32:
+        raise ValueError("invalid learning inputs")
+    files = set()
+    for pattern in patterns:
+        path = Path(pattern)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("expected checkout-relative metadata")
+        if "*" not in pattern:
+            files.add(cwd / path)
+            continue
+        if path.parent.name != "*" or pattern.count("*") != 1:
+            raise ValueError("expected directory/*/manifest")
+        parent = cwd / path.parent.parent
+        if parent.resolve(strict=True) != parent:
+            raise ValueError("invalid manifest directory")
+        with os.scandir(parent) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 128:
+                    raise ValueError("too many packages")
+                if entry.is_dir(follow_symlinks=False):
+                    manifest = Path(entry.path) / path.name
+                    if manifest.exists():
+                        files.add(manifest)
+    if not 1 <= len(files) <= 128:
+        raise ValueError("missing or excessive metadata")
+    return sorted(files)
+
+
+def fingerprint(root: Path, cwd: Path, args: list[str], patterns: list[str]) -> str:
+    env = {name: os.getenv(name) for name in (
+        "CI", "NODE_OPTIONS", "NODE_ENV", "CARGO_BUILD_JOBS", "RUSTFLAGS",
+        "RAYON_NUM_THREADS", "PYTEST_ADDOPTS", "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    )}
+    files = {}
+    size = 0
+    for path in inputs(cwd, patterns):
+        data = read_file(path, 2 * 1024 * 1024)
+        size += len(data)
+        if not data or size > 8 * 1024 * 1024:
+            raise ValueError("invalid metadata size")
+        files[str(path.relative_to(cwd))] = hashlib.sha256(data).hexdigest()
+    identity = json.dumps([1, str(root), args, env, files], sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def select_job(args: list[str], cwd: str | None) -> Selection | None:
     """Never use a project-supplied policy or execute a command during lookup."""
-    if not cwd or not os.path.isabs(cwd) or not args:
+    if not cwd or not os.path.isabs(cwd) or not (kind := family(args)):
         return None
     venv = args[0] in {".venv/bin/python", "./.venv/bin/python"} and args[1:] == ["-m", "pytest"]
-    if venv:
-        args = ["python", "-m", "pytest"]
-    if args[0] not in {"pnpm", "cargo", "python"}:
-        return None
+    canonical = ["python", "-m", "pytest"] if venv else args
     try:
         config = Path.home() / ".config/heavy-run/jobs.json"
         meta = config.lstat()
@@ -73,16 +153,35 @@ def measured_runner(args: list[str], cwd: str | None) -> str | None:
             return None
         directory = Path(cwd)
         for project in policy["projects"]:
+            root = Path(project["root"])
+            if not checkout(root, directory):
+                continue
+            if venv and not os.access(directory / ".venv/bin/python", os.X_OK):
+                return None
+            baseline = None
+            required = []
             for job in project["jobs"]:
-                if job["argv"] != args:
+                if job["argv"] != canonical:
                     continue
                 runner = job["runner"]
                 if runner not in ("medium-run", "large-run", "xlarge-run"):
                     return None
-                if checkout(Path(project["root"]), directory) and matches(job, directory):
-                    if venv and not os.access(directory / ".venv/bin/python", os.X_OK):
-                        return None
-                    return str(runner)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                required = job["requires"]
+                if matches(job, directory):
+                    baseline = str(runner)
+                break
+            learn = project.get("learn", {})
+            if kind not in learn:
+                return Selection(baseline, baseline=baseline) if baseline else None
+            key = fingerprint(root, directory, args, learn[kind] + required)
+            from history import recommend
+
+            return Selection(recommend(key, baseline), key, baseline)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
         return None
     return None
+
+
+def measured_runner(args: list[str], cwd: str | None) -> str | None:
+    choice = select_job(args, cwd)
+    return choice.runner if choice else None
