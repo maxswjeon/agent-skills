@@ -69,22 +69,22 @@ class MeasuredTest(unittest.TestCase):
         cmd = "pnpm --filter @example/ui test --maxWorkers=3"
         key = self.key(cmd)
         self.assertEqual(self.hook(cmd, CODEX)["updatedInput"]["command"], f"{guard.AUTO} {cmd}")
-        self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd), guard.Scope.LARGE)
         for _ in range(3):
             history.finish(history.begin(key, "2xlarge-run"), 2**30, 0, "ok")
         self.assertEqual(self.scope(cmd), guard.Scope.MEDIUM)
         self.assertEqual(self.hook("medium-run " + cmd, CLAUDE), {})
-        self.assertEqual(self.scope(cmd + " --coverage"), guard.Scope.HEAVY)
-        self.assertEqual(self.scope(cmd[:-1] + "4"), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd + " --coverage"), guard.Scope.LARGE)
+        self.assertEqual(self.scope(cmd[:-1] + "4"), guard.Scope.LARGE)
         self.assertEqual(self.scope(cmd + " | tee out"), guard.Scope.HEAVY)
         with patch.dict(os.environ, NODE_OPTIONS="--max-old-space-size=5000"):
-            self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+            self.assertEqual(self.scope(cmd), guard.Scope.LARGE)
         package.write_bytes(b"changed")
-        self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd), guard.Scope.LARGE)
         package.write_bytes(b"{}")
         self.assertEqual(self.scope(cmd), guard.Scope.MEDIUM)
         self.manifest.write_bytes(b"changed")
-        self.assertEqual(self.scope(cmd), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd), guard.Scope.LARGE)
         raw = (self.home / ".local/state/heavy-run/usage.sqlite3").read_bytes()
         self.assertNotIn(b"@example", raw)
         self.assertNotIn(os.fsencode(self.root), raw)
@@ -97,10 +97,27 @@ class MeasuredTest(unittest.TestCase):
         self.assertEqual(self.scope(BUILD), guard.Scope.LARGE)
         self.assertIn("/large-run", self.hook("medium-run " + BUILD, CODEX)["permissionDecisionReason"])
         history.finish(history.begin(key, "large-run"), 8 * 1024**3, 0, "pressure")
-        self.assertEqual(self.scope(BUILD), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(BUILD), guard.Scope.XLARGE)
         self.manifest.write_bytes(b"new version")
         self.assertNotEqual(self.key(BUILD), key)
-        self.assertEqual(self.scope(BUILD), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(BUILD), guard.Scope.MEDIUM)
+
+    def test_initial_profiles_and_preservation_of_known_large_jobs(self) -> None:
+        self.jobs[0]["runner"] = "xlarge-run"
+        self.save()
+        self.enable_learning()
+        with patch.dict(os.environ, PYTEST_ADDOPTS="", PYTEST_XDIST_AUTO_NUM_WORKERS=""):
+            for cmd in ("pytest", "uv run python -m pytest -q", "pnpm --filter @example/new build",
+                        "pnpm -F app run test --maxWorkers=1", "cargo test --frozen -p other -j 2"):
+                self.assertEqual(self.scope(cmd), guard.Scope.MEDIUM, cmd)
+        with patch.dict(os.environ, PYTEST_ADDOPTS="-n auto"):
+            self.assertEqual(self.scope("pytest"), guard.Scope.LARGE)
+        for cmd in ("pytest -n auto", "pnpm -r build", "pnpm --filter other test --maxWorkers=2",
+                    "pnpm --filter other test", "cargo build --workspace", "cargo test -p example -j 8"):
+            self.assertEqual(self.scope(cmd), guard.Scope.LARGE, cmd)
+        self.assertEqual(self.scope(BUILD), guard.Scope.XLARGE)
+        self.manifest.write_bytes(b"changed")
+        self.assertEqual(self.scope(BUILD), guard.Scope.XLARGE)
 
     def test_supported_suites_and_exclusions(self) -> None:
         self.enable_learning()

@@ -125,8 +125,9 @@ nonempty files that must exist, such as generated sources.
 Use canonical absolute Git roots. Linked worktrees qualify when their Git
 metadata points back to the same root and the manifests match. Each job
 must pin at least one file. The policy is limited to 256 KiB, each job to
-16 local regular files of up to 2 MiB each. Missing or changed inputs
-restore the default. Choose `medium-run`, `large-run` or `xlarge-run` with
+16 local regular files of up to 2 MiB each. A changed digest invalidates
+the baseline. Missing prerequisites prevent a match. Choose `medium-run`,
+`large-run` or `xlarge-run` with
 room for child processes and cache. Recheck peaks as code and tools change.
 Only configured files are checked. Source changes, the environment and
 the installed dependencies can still affect memory use.
@@ -168,21 +169,34 @@ the command or fingerprint starts a new sample series. A matching manual
 profile remains the starting size and minimum. Ordinary source changes,
 cache state and untracked inputs may still change actual memory use.
 
-* New commands use 24 GiB until three consecutive successful measurements.
-  Use the largest successful peak from the last 30 days. Select the smallest
-  profile leaving at least 25 percent of its capacity free, up to 24 GiB.
-  Peaks up to 3, 6 and 12 GiB select 4, 8 and 16 GiB respectively.
-* An unexpectedly high successful peak can raise a baseline immediately.
-  Failures, memory-limit events, OOM and incomplete samples select 24 GiB
-  until three fresh successes. The launcher never retries a command.
+* New jobs in a registered learning family start at 8 GiB. Use 4 GiB for a
+  single named pnpm package build, its tests with one worker or `--runInBand`,
+  a single Cargo package with `-j 1` or `-j 2`, and plain pytest with optional
+  verbosity or fail-fast flags and no worker or addopts environment overrides.
+  Extra options generally start at 8 GiB. An exact command with changed
+  manifests keeps any larger configured starting size. Available slots never
+  lower the selected limit. Unregistered jobs still default to 24 GiB.
+* Three successful measurements allow a smaller profile. Use the highest
+  successful peak from the last 30 days, reserving 25 percent headroom
+  where possible. Peaks up to 3, 6 and 12 GiB select 4, 8 and 16 GiB
+  respectively. Larger peaks select 24 GiB. Growth takes effect immediately.
+* An ordinary test or build failure is recorded without changing the
+  recommendation. It contributes no peak and preserves previous successes.
+  Cancelled or otherwise incomplete observations with a final record are
+  also neutral. A cgroup limit hit or OOM raises the next recommendation
+  one tier above the affected limit, capped at 24 GiB. Three subsequent
+  successes clear that increase. The launcher never retries a command.
 * `auto-run` and explicit wrappers from 4 GiB upward record eligible jobs.
   Manually selected profiles keep their limits. The observer runs inside
   the scope, starts the command once and reads `memory.peak` and
   `memory.events` after it exits. A surviving subprocess makes the sample
-  incomplete. If the whole scope dies, its unfinished row counts as
-  incomplete once the observer is gone. Live peers are ignored.
-* `--explain` reports the recommendation, starting profile, sample counts,
-  maximum successful peak in bytes and last outcome without starting the job.
+  incomplete. If the observer disappears without a final record, a whole-scope
+  OOM is possible. Apply the same one-tier increase and report `observer_lost`
+  when it determines the limit. Live peers are ignored.
+* `--explain` reports the recommendation, its reason, the initial profile,
+  sample counts, highest successful peak in bytes and last outcome. The
+  `successes_since_pressure` count tracks progress toward downsizing even
+  when an ordinary failure interrupts `consecutive_successes`. No job runs.
   `--stats` remains a separate systemd journal summary.
 
 The private SQLite file `~/.local/state/heavy-run/usage.sqlite3` stores
@@ -228,7 +242,8 @@ files default to `2xlarge-run`. For a reviewed Python file with a known
 working set, explicitly invoke `medium-run`, `large-run` or `xlarge-run`
 followed by `python script.py`. The hook cannot inspect its contents.
 Keep headroom for child processes and file cache. Use the largest profile
-when uncertain. Full builds and large suites default to `2xlarge-run`.
+when uncertain. Use `auto-run` for standalone builds and suites. It defaults
+to `2xlarge-run` outside the registered projects and job families.
 The hook checks smaller wrappers for recognizable larger tasks.
 The model chooses the wrapper up front. The hook can request a corrected
 command if it misses one.

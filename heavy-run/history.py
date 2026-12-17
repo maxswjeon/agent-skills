@@ -149,74 +149,78 @@ def finish(row: int, peak: int | None, status: int, outcome: str) -> None:
         connection.commit()
 
 
-def _rows(key: str) -> list[tuple[int, int | None, int | None, str | None]]:
+def _rows(key: str) -> list[tuple[str, int | None, int | None, str | None]]:
     connection = _read_connection()
     if connection is None:
         return []
     try:
         cutoff = int(time.time()) - RETENTION
         rows = connection.execute("""
-            SELECT started, peak, status, outcome, observer FROM runs
+            SELECT runner, peak, status, outcome, observer FROM runs
             WHERE job_key = ? AND started >= ?
             ORDER BY coalesce(finished, started) DESC, id DESC
         """, (key, cutoff))
-        return [(started, peak, status, outcome) for started, peak, status, outcome, owner in rows
+        return [(runner, peak, status, outcome) for runner, peak, status, outcome, owner in rows
                 if not owner or _observer(int(owner.partition(":")[0])) != owner]
     finally:
         connection.close()
 
 
-def _decision(key: str, baseline: str | None) -> dict[str, int | str | None]:
-    key = _key(key)
+def summary(key: str, baseline: str | None, initial: str = "large-run") -> dict[str, int | str | None]:
+    """Return the selected limit and the evidence used to choose it."""
     baseline = _runner(baseline, optional=True)
-    rows = _rows(key)
-    healthy_peaks = [
-        peak for _, peak, status, outcome in rows
-        if peak is not None and status == 0 and outcome == "ok"
-    ]
-    consecutive = 0
-    for _, peak, status, outcome in rows:
-        if peak is None or status != 0 or outcome != "ok":
-            break
-        consecutive += 1
-    peak = max(healthy_peaks, default=None)
-    required = "medium-run"
+    initial = baseline or str(_runner(initial))
+    rows = _rows(_key(key))
+    rank = list(PROFILES)
+    peak = None
+    successes = consecutive = 0
+    since_pressure = None
+    raised = cause = None
+    # Newest first. Failures and cancelled observations are neutral. A lost
+    # observer can mean the entire scope was killed by OOMPolicy=kill.
+    for index, (used, sample, status, outcome) in enumerate(rows):
+        if outcome == "ok" and status == 0 and sample is not None:
+            peak = max(peak or 0, sample)
+            successes += 1
+            if index == consecutive:
+                consecutive += 1
+        elif outcome in ("pressure", "oom", None):
+            if since_pressure is None:
+                since_pressure = successes
+            if successes < HEALTHY_RUNS:
+                next_tier = rank[min(rank.index(used) + 1, len(rank) - 1)]
+                if raised is None or PROFILES[next_tier] > PROFILES[raised]:
+                    raised = next_tier
+                    cause = outcome or "observer_lost"
+
+    if since_pressure is None:
+        since_pressure = successes
+    runner, reason = initial, "baseline" if baseline else "initial"
+    if not baseline and since_pressure >= HEALTHY_RUNS:
+        runner, reason = "medium-run", "learned"
     if peak is not None:
         required = next(
             (name for name, capacity in PROFILES.items() if peak <= capacity * 3 // 4),
             "2xlarge-run",
         )
-    rank = list(PROFILES)
-    if baseline is not None and rank.index(required) < rank.index(baseline):
-        required = baseline
-    # A configured baseline applies immediately. New jobs and jobs recovering
-    # from an unhealthy record need three uninterrupted healthy samples.
-    barrier = consecutive < len(rows)
-    if barrier and consecutive < HEALTHY_RUNS:
-        runner = "2xlarge-run"
-    elif baseline is not None:
-        runner = required
-    else:
-        runner = required if consecutive >= HEALTHY_RUNS else "2xlarge-run"
-    last = None
-    if rows:
-        last = rows[0][3] if rows[0][3] is not None else "incomplete"
+        if PROFILES[required] > PROFILES[runner]:
+            runner, reason = required, "peak"
+    if raised and PROFILES[raised] >= PROFILES[runner]:
+        runner, reason = raised, str(cause)
     return {
         "runner": runner,
         "baseline": baseline,
+        "initial": initial,
+        "reason": reason,
         "samples": len(rows),
-        "successes": len(healthy_peaks),
+        "successes": successes,
         "consecutive_successes": consecutive,
+        "successes_since_pressure": since_pressure,
         "peak_bytes": peak,
-        "last_outcome": last,
+        "last_outcome": (rows[0][3] or "incomplete") if rows else None,
     }
 
 
 def recommend(key: str, baseline: str | None) -> str:
     """Choose a profile without creating or modifying the history database."""
-    return str(_decision(key, baseline)["runner"])
-
-
-def summary(key: str, baseline: str | None) -> dict[str, int | str | None]:
-    """Return bounded decision evidence without command text or paths."""
-    return _decision(key, baseline)
+    return str(summary(key, baseline)["runner"])

@@ -2,7 +2,6 @@
 import fcntl
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -113,12 +112,7 @@ def main(program: str, args: list[str]) -> int:
         print(name)
         return 0
     if query == "--explain":
-        from history import summary
-
-        try:
-            details = summary(job.key, job.baseline) if job and job.key else {"runner": name}
-        except (OSError, ValueError, sqlite3.Error):
-            details = {"runner": "2xlarge-run"}
+        details = job.details if job and job.details else {"runner": name}
         print(json.dumps({"learning": bool(job and job.key), **details}, indent=2))
         return 0
     if name not in PROFILES:

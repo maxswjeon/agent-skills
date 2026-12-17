@@ -122,6 +122,34 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(self.called_units(), ["large-job.scope", "heavy-job.scope"])
         self.assertIn("MemoryMax=24G", self.arguments())
 
+    def test_new_job_can_start_alongside_heavy_without_bypassing_budget(self) -> None:
+        config = self.root / ".config/heavy-run/jobs.json"
+        config.parent.mkdir(parents=True)
+        (self.root / ".git").mkdir()
+        (self.root / "manifest").write_bytes(b"test")
+        project = {"root": str(self.root.resolve()), "jobs": [], "learn": {"pytest": ["manifest"]}}
+        config.write_text(json.dumps({"version": 1, "projects": [project]}))
+        config.chmod(0o600)
+
+        def launch(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([self.bin / "auto-run", *args], cwd=self.root, env=self.env,
+                                  text=True, capture_output=True, check=False)
+
+        self.env.update(ACTIVE_UNITS="heavy-job.scope|large-job.scope",
+                        PYTEST_ADDOPTS="", PYTEST_XDIST_AUTO_NUM_WORKERS="")
+        report = json.loads(launch("--explain", "pytest").stdout)
+        self.assertEqual((report["initial"], report["runner"]), ("medium-run", "medium-run"))
+        self.assertEqual(report["reason"], "initial")
+        self.assertEqual(launch("pytest").returncode, 0)
+        self.assertIn("MemoryMax=4G", self.arguments())
+        self.assertIn("MemorySwapMax=0", self.arguments())
+        self.assertEqual(launch("pytest", "-n", "auto").returncode, 75)
+        self.assertEqual(launch("python", "train.py").returncode, 75)
+        self.env["ACTIVE_UNITS"] = "heavy-job.scope"
+        self.assertEqual(launch("pytest", "-n", "auto").returncode, 0)
+        self.assertEqual(self.called_units(), ["medium-job.scope", "large-job.scope"])
+        self.assertIn("MemoryMax=8G", self.arguments())
+
     def test_selects_independent_units_and_limits(self) -> None:
         for name, unit, limit in (
             ("micro-run", "micro-job.scope", "MemoryMax=256M"),

@@ -38,18 +38,19 @@ class HistoryTest(unittest.TestCase):
 
     def test_missing_history_is_read_only_and_conservative(self) -> None:
         path = self.home / ".local/state/heavy-run/usage.sqlite3"
-        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        self.assertEqual(history.recommend(KEY, None), "large-run")
         self.assertEqual(history.summary(KEY, "medium-run"), {
             "runner": "medium-run", "baseline": "medium-run", "samples": 0,
             "successes": 0, "consecutive_successes": 0, "peak_bytes": None,
-            "last_outcome": None,
+            "last_outcome": None, "initial": "medium-run", "reason": "baseline",
+            "successes_since_pressure": 0,
         })
         self.assertFalse(path.exists())
 
     def test_three_successes_unlock_profile_with_headroom(self) -> None:
         for count, peak in enumerate((2 * GIB, 2 * GIB, 3 * GIB), 1):
             self.complete(peak)
-            expected = "medium-run" if count == 3 else "2xlarge-run"
+            expected = "medium-run" if count == 3 else "large-run"
             self.assertEqual(history.recommend(KEY, None), expected)
         report = history.summary(KEY, None)
         self.assertEqual(report["peak_bytes"], 3 * GIB)
@@ -67,25 +68,46 @@ class HistoryTest(unittest.TestCase):
             self.complete(2 * GIB, key=OTHER)
         self.assertEqual(history.recommend(OTHER, "large-run"), "large-run")
 
-    def test_failure_pressure_oom_pending_and_missing_peak_reset_learning(self) -> None:
-        for _ in range(3):
-            self.complete(2 * GIB)
-        self.assertEqual(history.recommend(KEY, None), "medium-run")
-        self.complete(2 * GIB, "failed", 1)
-        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
-        self.complete(5 * GIB)
-        self.assertEqual(history.recommend(KEY, "medium-run"), "2xlarge-run")
+    def test_failed_tests_neither_erase_history_nor_count_as_successes(self) -> None:
+        self.complete(2 * GIB, "failed", 1, runner="medium-run")
+        self.assertEqual(history.recommend(KEY, "medium-run"), "medium-run")
+        self.assertEqual(history.recommend(KEY, None), "large-run")
         for _ in range(2):
             self.complete(2 * GIB)
+        self.complete(1, "failed", 2)
         self.assertEqual(history.recommend(KEY, None), "large-run")
-        self.complete(3 * GIB, "pressure")
+        self.complete(2 * GIB)
+        self.complete(1, "failed", 1)
+        report = history.summary(KEY, None)
+        self.assertEqual(report["last_outcome"], "failed")
+        self.assertEqual(report["runner"], "medium-run")
+        self.assertEqual(report["successes"], 3)
+        self.assertEqual(report["successes_since_pressure"], 3)
+        self.assertEqual(report["consecutive_successes"], 0)
+        self.complete(1, "incomplete", -15)
+        self.assertEqual(history.recommend(KEY, None), "medium-run")
+
+    def test_memory_events_raise_one_tier_and_survive_ordinary_failures(self) -> None:
+        for current, expected, outcome in (
+            ("medium-run", "large-run", "pressure"), ("large-run", "xlarge-run", "oom"),
+            ("xlarge-run", "2xlarge-run", "oom"), ("2xlarge-run", "2xlarge-run", "pressure"),
+        ):
+            self.complete(1, outcome, 137 if outcome == "oom" else 0, runner=current)
+            self.complete(1, "failed", 1, runner=expected)
+            self.assertEqual(history.recommend(KEY, "medium-run"), expected)
+        self.complete(GIB)
+        self.complete(GIB)
         self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
-        self.complete(3 * GIB, "oom", 137)
-        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
-        pending = history.begin(KEY, "2xlarge-run")
-        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
-        history.finish(pending, None, 1, "incomplete")
-        self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+        self.complete(GIB)
+        self.assertEqual(history.recommend(KEY, None), "medium-run")
+
+    def test_memory_evidence_applies_before_three_successes(self) -> None:
+        self.complete(7 * GIB, runner="large-run")
+        self.assertEqual(history.recommend(KEY, None), "xlarge-run")
+        self.complete(1, "failed", 1)
+        self.assertEqual(history.recommend(KEY, None), "xlarge-run")
+        self.complete(1, "pressure", runner="medium-run")
+        self.assertEqual(history.recommend(KEY, None), "xlarge-run")
 
     def test_running_peer_does_not_look_like_a_killed_observer(self) -> None:
         for _ in range(3):
@@ -93,7 +115,8 @@ class HistoryTest(unittest.TestCase):
         row = history.begin(KEY, "medium-run")
         self.assertEqual(history.recommend(KEY, None), "medium-run")
         with patch("history._observer", return_value=None):
-            self.assertEqual(history.recommend(KEY, None), "2xlarge-run")
+            self.assertEqual(history.recommend(KEY, None), "large-run")
+            self.assertEqual(history.summary(KEY, None)["reason"], "observer_lost")
         history.finish(row, 4 * GIB, 0, "ok")
         self.assertEqual(history.recommend(KEY, None), "large-run")
 

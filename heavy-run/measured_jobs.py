@@ -61,7 +61,7 @@ def matches(job: dict, cwd: Path) -> bool:
 class Selection:
     runner: str
     key: str | None = None
-    baseline: str | None = None
+    details: dict[str, int | str | None] | None = None
 
 
 def family(args: list[str]) -> str | None:
@@ -88,6 +88,26 @@ def family(args: list[str]) -> str | None:
                                      {"python", "python3", ".venv/bin/python", "./.venv/bin/python"}):
         return "pytest"
     return None
+
+
+def initial_runner(kind: str, args: list[str]) -> str:
+    """Choose by command shape alone, never by free slots."""
+    command = " ".join(args)
+    if (kind == "pytest"
+            and not (os.getenv("PYTEST_ADDOPTS") or os.getenv("PYTEST_XDIST_AUTO_NUM_WORKERS"))
+            and re.fullmatch(r"(?:uv run )?(?:(?:python3?|(?:\./)?\.venv/bin/python) -m )?pytest(?: -[qvx]+)*",
+                             command)):
+        return "medium-run"
+    if kind == "pnpm" and re.fullmatch(
+        r"pnpm (?:--filter[ =]|-F )(?:@[\w.-]+/)?[\w][\w.-]* (?:run )?"
+        r"(?:build|test (?:--maxWorkers[ =]1|--runInBand))", command,
+    ):
+        return "medium-run"
+    if kind == "cargo" and re.fullmatch(
+        r"cargo (?:build|test) (?:--frozen )?-p [\w-]+ -j ?[12]", command,
+    ):
+        return "medium-run"
+    return "large-run"
 
 
 def inputs(cwd: Path, patterns: list[str]) -> list[Path]:
@@ -159,6 +179,7 @@ def select_job(args: list[str], cwd: str | None) -> Selection | None:
             if venv and not os.access(directory / ".venv/bin/python", os.X_OK):
                 return None
             baseline = None
+            initial = initial_runner(kind, args)
             required = []
             for job in project["jobs"]:
                 if job["argv"] != canonical:
@@ -169,14 +190,19 @@ def select_job(args: list[str], cwd: str | None) -> Selection | None:
                 required = job["requires"]
                 if matches(job, directory):
                     baseline = str(runner)
+                elif runner in ("large-run", "xlarge-run"):
+                    # Changed manifests reset learning. Keep the last known
+                    # larger starting size until fresh evidence is available.
+                    initial = str(runner)
                 break
             learn = project.get("learn", {})
             if kind not in learn:
-                return Selection(baseline, baseline=baseline) if baseline else None
+                return Selection(baseline) if baseline else None
             key = fingerprint(root, directory, args, learn[kind] + required)
-            from history import recommend
+            from history import summary
 
-            return Selection(recommend(key, baseline), key, baseline)
+            details = summary(key, baseline, initial)
+            return Selection(str(details["runner"]), key, details)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
         return None
     return None
