@@ -564,6 +564,9 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
                 if option in {"-o", "-O", "--rcfile", "--init-file"}:
                     args = args[1:]
             return required_scope(command.stdin, depth + 1) if command.stdin else Scope.DIRECT
+        if name == "auto-run":
+            # The launcher rechecks argv and metadata, defaulting to 24 GiB.
+            return Scope.DIRECT
         if name in WRAPPERS:
             available = WRAPPERS[name]
             if available == Scope.XXLARGE:
@@ -619,7 +622,7 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
     return Scope.DIRECT
 
 
-def required_scope(source: str, depth: int = 0, cwd: str | None = None) -> Scope:
+def default_scope(source: str, depth: int, cwd: str | None) -> Scope:
     if depth >= 8:
         return Scope.HEAVY
     parts = commands(source)
@@ -646,6 +649,39 @@ def required_scope(source: str, depth: int = 0, cwd: str | None = None) -> Scope
     return scope
 
 
+# Never use the general tokenizer to grant an exception. It intentionally
+# discards redirects, comments and separators when classifying ordinary jobs.
+SIMPLE_JOB = re.compile(
+    r"""[ \t]*(?P<cd>cd[ \t]+(?:--[ \t]+)?(?P<dir>/[\w./@+-]+)[ \t]*&&[ \t]*)?"""
+    r"""(?:(?P<wrapper>(?:"\$HOME/\.local/bin/[\w-]+-run"|[\w./~-]+-run))[ \t]+)?"""
+    r"""(?P<job>(?:pnpm|python|(?:\./)?\.venv/bin/python|cargo)"""
+    r"""(?:[ \t]+(?:[\w@./=+-]+|'[\w@./=+-]+'|"[\w@./=+-]+"))+)[ \t]*"""
+)
+AUTO = '"$HOME/.local/bin/auto-run"'
+
+
+def classify(source: str, depth: int, cwd: str | None) -> tuple[Scope, str | None]:
+    """A rewrite is possible only for a single literal, unwrapped job."""
+    if depth == 0 and cwd and len(source) <= 4096 and (match := SIMPLE_JOB.fullmatch(source)):
+        wrapper = os.path.basename((match["wrapper"] or "").strip('"'))
+        job = match["job"]
+        args = [arg.strip("'\"") for arg in job.split()]
+        if (not wrapper or wrapper in WRAPPERS) and {"build", "test", "pytest"}.intersection(args):
+            from measured_jobs import measured_runner
+
+            runner = measured_runner(args, match["dir"] or cwd)
+            if runner:
+                scope = WRAPPERS[runner]
+                if wrapper:
+                    return (Scope.DIRECT if WRAPPERS[wrapper] >= scope else scope), None
+                return scope, f'{match["cd"] or ""}{AUTO} {job}'
+    return default_scope(source, depth, cwd), None
+
+
+def required_scope(source: str, depth: int = 0, cwd: str | None = None) -> Scope:
+    return classify(source, depth, cwd)[0]
+
+
 def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
     return required_scope(source, depth, cwd) != Scope.DIRECT
 
@@ -658,7 +694,22 @@ def decision(event: dict) -> dict | None:
     cwd = tool.get("workdir", tool.get("cwd", event.get("cwd")))
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         cwd = None
-    scope = required_scope(source, cwd=cwd) if isinstance(source, str) else Scope.DIRECT
+    if not isinstance(source, str):
+        return None
+    scope, rewritten = classify(source, 0, cwd)
+    if rewritten:
+        # Codex requires "allow" for a rewrite. Claude interprets "allow" as
+        # approval, so never send it to Claude or an unidentified client.
+        updated = {"hookEventName": "PreToolUse", "updatedInput": {**tool, "command": rewritten}}
+        transcript = event.get("transcript_path")
+        if (event.get("turn_id") and isinstance(transcript, str)
+                and os.path.basename(transcript).startswith("rollout-")
+                and str(event.get("tool_use_id", "")).startswith("call_")):
+            return {"hookSpecificOutput": {**updated, "permissionDecision": "allow"}}
+        if (str(event.get("tool_use_id", "")).startswith("toolu_")
+                and event.get("permission_mode") in ("default", "acceptEdits", "dontAsk", "bypassPermissions")):
+            return {"hookSpecificOutput": updated}
+        # Auto mode can discard a rewrite. Require a wrapped retry there.
     if scope != Scope.DIRECT:
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -669,6 +720,7 @@ def decision(event: dict) -> dict | None:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     result = decision(json.load(sys.stdin))
     if result is not None:
         print(json.dumps(result))

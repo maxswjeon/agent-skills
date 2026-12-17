@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -32,9 +33,9 @@ class WrapperTest(unittest.TestCase):
         wrapper = (PACKAGE / "heavy-run").read_bytes()
         lib = self.root / ".local/libexec/heavy-run"
         lib.mkdir(parents=True)
-        for helper in ("run_profiles.py", "stats.py"):
+        for helper in ("run_profiles.py", "stats.py", "measured_jobs.py"):
             shutil.copyfile(PACKAGE / helper, lib / helper)
-        for name in (*PROFILES, *ALIASES):
+        for name in (*PROFILES, *ALIASES, "auto-run"):
             path = self.bin / name
             path.write_bytes(wrapper)
             path.chmod(0o755)
@@ -90,6 +91,36 @@ class WrapperTest(unittest.TestCase):
 
     def called_units(self) -> list[str]:
         return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def test_auto_resolves_again_at_launch_without_changing_argv(self) -> None:
+        command = ["pnpm", "--filter", "@example/ui", "test", "--maxWorkers=2"]
+        config = self.root / ".config/heavy-run/jobs.json"
+        config.parent.mkdir(parents=True)
+        (self.root / ".git").mkdir()
+        manifest = self.root / "package.json"
+        manifest.write_bytes(b"{}")
+        job = {"argv": command, "runner": "large-run", "requires": [],
+               "sha256": {"package.json": hashlib.sha256(b"{}").hexdigest()}}
+        project = {"root": str(self.root.resolve()), "jobs": [job]}
+        config.write_text(json.dumps({"version": 1, "projects": [project]}))
+        config.chmod(0o600)
+
+        def launch(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([str(self.bin / "auto-run"), *args], cwd=self.root,
+                                  env=self.env, text=True, capture_output=True, check=True)
+
+        self.assertEqual(launch("--resolve", *command).stdout.strip(), "large-run")
+        self.assertEqual(launch("--resolve", *command[:-1]).stdout.strip(), "2xlarge-run")
+        self.assertEqual(self.called_units(), [])
+        launch(*command)
+        self.assertEqual(self.called_units(), ["large-job.scope"])
+        self.assertIn("MemoryMax=8G", self.arguments())
+        self.assertIn("MemorySwapMax=0", self.arguments())
+        self.assertEqual(self.arguments()[-len(command):], command)
+        manifest.write_bytes(b"changed")
+        launch(*command)
+        self.assertEqual(self.called_units(), ["large-job.scope", "heavy-job.scope"])
+        self.assertIn("MemoryMax=24G", self.arguments())
 
     def test_selects_independent_units_and_limits(self) -> None:
         for name, unit, limit in (

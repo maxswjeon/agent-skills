@@ -36,8 +36,8 @@ Use a host with cgroup v2 memory controls, a working systemd user manager,
 /usr/bin/python3 -I install.py --check
 ```
 
-The installer copies the same wrapper to six names and two aliases in `~/.local/bin/`.
-The filename selects the scope. The allocator, guard and
+The installer copies the same wrapper to six names, two aliases and `auto-run`
+in `~/.local/bin/`. The filename selects the scope or automatic routing. The allocator, guard and
 accounting helper live in `~/.local/libexec/heavy-run/`. Reinstall after reviewing updates.
 It adds one Bash matcher to the user's Codex `hooks.json` and Claude
 `settings.json`, respecting `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Add
@@ -52,9 +52,10 @@ open `/hooks` and review and trust the new user PreToolUse command. In
 
 ## Behavior
 
-A matching shell request receives a denial with a retry instruction. The hook
-never executes input, rewrites commands, or grants permission. Other requests
-get no decision. Put the wrapper around the outer command once.
+Put the wrapper around the outer command once. The hook never executes input.
+By default it denies a missing or undersized wrapper and gives a retry
+instruction. Measured builds and tests can opt into automatic routing below.
+Other requests get no decision.
 
 ```sh
 "$HOME/.local/bin/micro-run" python -c 'import json; print(json.dumps([1,2]))'
@@ -82,6 +83,66 @@ usually pass. Unknown Python scripts are treated as jobs. Detection uses shell
 syntax and command names. It cannot estimate real memory use, expand aliases,
 inspect arbitrary scripts or cover every shell construct. Commands outside the
 agents' Bash tool are outside its scope.
+
+## Automatic profiles for measured builds and tests
+
+Use `auto-run` from a checkout root. It looks up the actual directory and
+argument list at launch. It reserves the same slots and memory budget as
+an explicit wrapper. Unmatched jobs use `2xlarge-run`. Preview the decision
+without reserving a slot or running the command with `--resolve`.
+
+```sh
+auto-run --resolve pnpm --filter @example/ui test --maxWorkers=2
+auto-run pnpm --filter @example/ui test --maxWorkers=2
+```
+
+Store measurements privately in `~/.config/heavy-run/jobs.json`. The file
+must be owned by the user and have no group or other write bits. The
+installer leaves it alone. Replace the example digest with the output of
+`sha256sum` for the measured manifest. Include lockfiles, workspace configuration
+and relevant package manifests in `sha256`. Use `requires` for additional
+nonempty files that must exist, such as generated sources.
+
+```json
+{
+  "version": 1,
+  "projects": [{
+    "root": "/home/user/projects/example",
+    "jobs": [{
+      "argv": ["pnpm", "--filter", "@example/ui", "test", "--maxWorkers=2"],
+      "runner": "medium-run",
+      "sha256": {"packages/ui/package.json": "<sha256>"},
+      "requires": []
+    }]
+  }]
+}
+```
+
+Use canonical absolute Git roots. Linked worktrees qualify when their Git
+metadata points back to the same root and the manifests match. Each job
+must pin at least one file. The policy is limited to 256 KiB, each job to
+16 local regular files of up to 2 MiB each. Missing or changed inputs
+restore the default. Choose `medium-run`, `large-run` or `xlarge-run` with
+room for child processes and cache. Recheck peaks as code and tools change.
+Only configured files are checked. Source changes, the environment and
+the installed dependencies can still affect memory use.
+
+For a single matching pnpm, Cargo or Python job the hook adds `auto-run`
+before the command. A literal `cd /absolute/path &&` may precede it. Quote
+marks around literal arguments are fine. A measured `python -m pytest`
+also accepts the checkout's executable `.venv/bin/python`. Worker counts
+and other arguments are preserved. Extra flags, redirection, pipelines
+and other command combinations receive ordinary checks. Explicit wrappers
+at or above the measured size stay in place.
+
+[Codex](https://developers.openai.com/codex/hooks/) requires an `allow`
+decision with the changed input for a PreToolUse rewrite. The hook leaves
+sandbox settings and approval requests alone.
+[Claude Code](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)
+receives the changed input without an approval decision. Command-based
+permission rules can see the wrapper as the executable. In Claude auto
+mode or when client metadata is ambiguous, the hook requires a wrapped
+retry. Use `auto-run` on the first call to avoid a retry.
 
 ## Small inline Python tasks
 
@@ -119,7 +180,7 @@ files default to `2xlarge-run`. For a reviewed Python file with a known
 working set, explicitly invoke `medium-run`, `large-run` or `xlarge-run`
 followed by `python script.py`. The hook cannot inspect its contents.
 Keep headroom for child processes and file cache. Use the largest profile
-when uncertain. Full builds and large suites still require `2xlarge-run`.
+when uncertain. Full builds and large suites default to `2xlarge-run`.
 The hook checks smaller wrappers for recognizable larger tasks.
 The model chooses the wrapper up front. The hook can request a corrected
 command if it misses one.
@@ -145,7 +206,7 @@ records and window boundaries can affect both counts.
 ## Test or remove
 
 ```sh
-/usr/bin/python3 -m unittest -v test_guard.py test_inline.py test_light.py test_install.py test_wrapper.py
+/usr/bin/python3 -m unittest -v test_guard.py test_inline.py test_light.py test_install.py test_wrapper.py test_measured.py
 /usr/bin/python3 -I install.py --uninstall
 ```
 

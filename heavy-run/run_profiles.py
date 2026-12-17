@@ -92,6 +92,20 @@ def reserve(program: str, profile: Profile) -> str | None:
 
 def main(program: str, args: list[str]) -> int:
     name = ALIASES.get(program, program)
+    if name == "auto-run":
+        from measured_jobs import measured_runner
+
+        explain = args[:1] == ["--resolve"]
+        if explain:
+            args = args[1:]
+        if not args or args[0] == "--help":
+            print("auto-run [--resolve] COMMAND [ARG ...]")
+            print("Use a measured profile or fall back to 2xlarge-run. --resolve only prints the name.")
+            return 0 if args else 2
+        name = measured_runner(args, os.getcwd()) or "2xlarge-run"
+        if explain:
+            print(name)
+            return 0
     if name not in PROFILES:
         print(f"{program}: invoke as {', '.join(PROFILES)}", file=sys.stderr)
         return 2
@@ -128,4 +142,6 @@ def main(program: str, args: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Isolated Python omits the script directory. Load only our installed sibling.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     raise SystemExit(main(sys.argv[1], sys.argv[2:]))

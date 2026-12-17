@@ -27,6 +27,7 @@ class InstallerTest(unittest.TestCase):
         (self.package / "heavy-run").write_bytes(b"#!/bin/sh\nexec true\n")
         (self.package / "run_profiles.py").write_bytes(b"#!/usr/bin/python3\n")
         (self.package / "guard.py").write_bytes(b"#!/usr/bin/python3\n")
+        (self.package / "measured_jobs.py").write_bytes((PACKAGE / "measured_jobs.py").read_bytes())
         (self.package / "stats.py").write_bytes((PACKAGE / "stats.py").read_bytes())
         self.extra = self.home / ".claude-work"
         codex = self.home / ".codex/hooks.json"
@@ -57,6 +58,7 @@ class InstallerTest(unittest.TestCase):
     def test_install_check_idempotence_and_uninstall(self) -> None:
         self.run_installer()
         runners = (
+            "auto-run",
             "micro-run",
             "small-run",
             "medium-run",
@@ -85,7 +87,7 @@ class InstallerTest(unittest.TestCase):
         self.run_installer()
         self.assertEqual(snapshots, {path: path.read_bytes() for path in snapshots})
         self.run_installer("--check")
-        for missing in (self.home / ".local/bin/xlarge-run", helper):
+        for missing in (self.home / ".local/bin/xlarge-run", helper, helper.with_name("measured_jobs.py")):
             missing.unlink()
             result = self.run_installer("--check", check=False)
             self.assertNotEqual(result.returncode, 0)
