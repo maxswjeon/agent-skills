@@ -3,9 +3,11 @@ import ast
 import json
 import os
 import re
+import stat
 import sys
 import warnings
 from dataclasses import dataclass, field
+from pathlib import Path
 
 RETRY = (
     'This job needs the shared 24 GiB, zero-swap scope. Retry with '
@@ -40,6 +42,7 @@ def unquote(match: re.Match[str]) -> str:
 class Command:
     args: list[str] = field(default_factory=list)
     stdin: str | None = None
+    literal_stdin: bool = False
 
 
 def commands(source: str) -> list[Command]:
@@ -67,27 +70,17 @@ def commands(source: str) -> list[Command]:
             word = QUOTED.sub(unquote, token)
             if redirect in ("<<", "<<-"):
                 pending.append((parts[-1], word, redirect == "<<-"))
+                parts[-1].literal_stdin = token in {f"'{word}'", f'"{word}"'}
             elif redirect == "<<<":
                 parts[-1].stdin = word
+                parts[-1].literal_stdin = False
             elif not redirect:
                 parts[-1].args.append(word)
             redirect = ""
     return [part for part in parts if part.args]
 
 
-def probe(code: str | None) -> bool:
-    """Exempt small constant/metadata probes. Treat unknown Python as a job."""
-    if code is None or len(code) > 1024:
-        return False
-    try:
-        # Parsing historical scripts with legacy escapes can emit SyntaxWarning.
-        # The hook must never echo a fragment of the command to stderr.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            warnings.simplefilter("ignore", DeprecationWarning)
-            tree = ast.parse(code)
-    except (SyntaxError, ValueError, RecursionError):
-        return False
+def metadata_probe(tree: ast.Module) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
@@ -110,6 +103,214 @@ def probe(code: str | None) -> bool:
     return True
 
 
+MAX_INPUT = 256 * 1024
+MAX_TEXT = 4 * 1024 * 1024
+MAX_SAMPLE = 4096
+LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "tmpfs", "overlay"}
+NUMBER = object()  # An observed value must never be used as a literal read or replace count.
+METADATA = object()
+
+
+def local_file_size(path: str, cwd: str) -> int | None:
+    """Inspect mount types and metadata only, without following symlinks."""
+    target = Path(cwd) / path
+    try:
+        mounts = {}
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as info:
+            for line in info:
+                fields, kind = line.split(" - ", 1)
+                point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields.split()[4])
+                mounts[point] = kind.split()[0]
+        if "/" not in mounts:
+            return None
+        for entry in (*reversed(target.parents), target):
+            if str(entry) in mounts and mounts[str(entry)] not in LOCAL_FS:
+                return None
+            meta = entry.lstat()
+            if stat.S_ISLNK(meta.st_mode):
+                return None
+            if entry == target and stat.S_ISREG(meta.st_mode):
+                return meta.st_size
+        return None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+@dataclass(frozen=True)
+class File:
+    path: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class Text:
+    limit: int
+    changed: bool = False
+
+
+def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
+    """Recognize a small subset of Python, tracking sizes without evaluating code."""
+    if len(tree.body) > 48:
+        return False
+    bindings: dict[str, object] = {}
+    imported: set[str] = set()
+    read_path = write_path = None
+    reads = 0
+    handles = 0
+
+    def require(ok: bool) -> None:
+        if not ok:
+            raise ValueError
+
+    def value(node: ast.expr) -> object:
+        nonlocal read_path, write_path, reads, handles
+        if isinstance(node, ast.Constant) and type(node.value) in (int, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return bindings[node.id]
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            a, b = value(node.left), value(node.comparators[0])
+            require((isinstance(a, str) and isinstance(b, Text) and isinstance(node.ops[0], (ast.In, ast.NotIn)))
+                    or ((a is NUMBER or type(a) is int) and (b is NUMBER or type(b) is int)))
+            return True
+        if isinstance(node, ast.Attribute):
+            if "sys" in imported and ast.unparse(node) in {"sys.version", "sys.version_info", "sys.executable"}:
+                return METADATA
+            require(node.attr in {"st_size", "st_mtime", "st_mode"} and value(node.value) is METADATA)
+            return NUMBER
+        if not isinstance(node, ast.Call):
+            raise TypeError
+        args = [value(a) for a in node.args]
+        for kw in node.keywords:
+            require(kw.arg == "encoding" and value(kw.value) in ("utf-8", "utf8", "UTF-8"))
+        func = ast.unparse(node.func)
+        if func in {"os.getcwd", "platform.python_version", "Path.cwd", "pathlib.Path.cwd"}:
+            require(func.split(".")[0] in imported and not args and not node.keywords)
+            return METADATA
+        if func == "print":
+            require(all(not isinstance(arg, Text) or arg.limit <= MAX_SAMPLE for arg in args))
+            return None
+        if func == "len":
+            require(len(args) == 1 and isinstance(args[0], (Text, str)))
+            return NUMBER
+        if func in {"open", "Path", "pathlib.Path"}:
+            require(1 <= len(args) <= 2 and isinstance(args[0], str) and bool(args[0]))
+            if func != "open":
+                require(func.split(".")[0] in imported and len(args) == 1)
+                return File(str(args[0]), "path")
+            require(len(args) == 1 or args[1] in ("r", "rt", "rb", "w", "wt"))
+            handles += 1
+            return File(str(args[0]), str(args[1]) if len(args) == 2 else "r")
+        if func in {"os.stat", "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize"}:
+            require("os" in imported and len(args) == 1 and isinstance(args[0], (str, File)))
+            return METADATA if func == "os.stat" else NUMBER
+        if not isinstance(node.func, ast.Attribute):
+            raise TypeError
+        op = node.func.attr
+        if func in ("sys.stdin.read", "sys.stdin.readline", "sys.stdin.buffer.read"):
+            require("sys" in imported)
+            obj: object = File("", "stdin")
+        else:
+            obj = value(node.func.value)
+        if isinstance(obj, File):
+            if obj.mode not in {"path", "stdin"}:
+                handles -= 1
+            if obj.mode == "path" and op in ("exists", "is_file", "is_dir", "stat"):
+                require(not args)
+                return METADATA if op == "stat" else True
+            if (obj.mode in ("r", "rb", "rt", "stdin") and op in ("read", "readline")) or (
+                obj.mode == "path" and op == "read_text"
+            ):
+                reads += 1
+                require(reads == 1 and write_path is None)
+                if args:
+                    size, = args
+                    if type(size) is not int or op == "read_text" or not 0 <= size <= MAX_SAMPLE:
+                        raise ValueError
+                    return Text(size)
+                require(obj.mode not in ("stdin", "rb") and op != "readline")
+                read_path = obj.path
+                return Text(MAX_INPUT)
+            require((obj.mode, op) in {("path", "write_text"), ("w", "write"), ("wt", "write")})
+            require(len(args) == 1 and isinstance(args[0], Text) and args[0].changed)
+            require(write_path is None and read_path == obj.path)
+            write_path = obj.path
+            return None
+        if not isinstance(obj, Text):
+            raise TypeError
+        if op == "count" and len(args) == 1 and isinstance(args[0], str):
+            return NUMBER
+        require(op == "replace" and len(args) in (2, 3))
+        old, new = args[:2]
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            raise ValueError
+        count = obj.limit // len(old)
+        if len(args) == 3:
+            n = args[2]
+            if type(n) is not int or n < 0:
+                raise ValueError
+            count = min(count, n)
+        limit = obj.limit + max(0, len(new) - len(old)) * count
+        require(limit <= MAX_TEXT)
+        return Text(limit, changed=True)
+
+    try:
+        for s in tree.body:
+            if isinstance(s, ast.Import):
+                for alias in s.names:
+                    require(alias.name in {"sys", "os", "pathlib", "platform"} and alias.asname is None)
+                    imported.add(alias.name)
+            elif isinstance(s, ast.ImportFrom):
+                require(s.module == "pathlib" and not s.level and len(s.names) == 1)
+                require(s.names[0].name == "Path" and s.names[0].asname is None)
+                imported.add("Path")
+            elif isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+                name = s.targets[0].id
+                require(name not in {"open", "Path", "pathlib", "sys", "os", "platform", "print", "len"})
+                bindings[name] = value(s.value)
+            elif isinstance(s, ast.Assert):
+                value(s.test)
+                if s.msg:
+                    value(s.msg)
+            elif isinstance(s, ast.Expr):
+                value(s.value)
+            else:
+                return False
+        if handles:
+            return False
+        if read_path is None:
+            return True
+        if read_path != write_path or not cwd:
+            return False
+        target = Path(cwd) / read_path
+        if target.anchor != "/" or ".." in target.parts or len(target.parts) < 2:
+            return False
+        if target.parts[1] in {"proc", "sys", "dev", "run"}:
+            return False
+        size = local_file_size(read_path, cwd)
+        return size is not None and 0 <= size <= MAX_INPUT
+    except (KeyError, ValueError, RecursionError, TypeError):
+        return False
+
+
+def probe(code: str | None, cwd: str | None = None, literal: bool = False) -> bool:
+    if code is None or len(code) > 8192:
+        return False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", DeprecationWarning)
+            tree = ast.parse(code)
+        if len(code) <= 1024 and metadata_probe(tree):
+            return True
+        # A quoted here-doc delimiter disables shell expansion throughout its body.
+        if not literal and ("$" in code or "`" in code):
+            return False
+        return bounded_inline(tree, cwd)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+
 def full_tests(args: list[str]) -> bool:
     selectors = {"-k", "-t", "--testNamePattern", "--version", "--help", "-h"}
     if any(arg in selectors for arg in args):
@@ -124,13 +325,13 @@ def full_tests(args: list[str]) -> bool:
     return len(files) != 1
 
 
-def python_job(args: list[str], stdin: str | None) -> bool:
+def python_job(args: list[str], command: Command, cwd: str | None = None) -> bool:
     while args:
         opt, *args = args
         if opt in ("--version", "-V", "-VV", "--help", "-h"):
             return False
         if inline := re.fullmatch(r"-[BIOSquv]*c(.*)", opt, re.DOTALL):
-            return not probe(inline[1] or (args[0] if args else None))
+            return not probe(inline[1] or (args[0] if args else None), cwd)
         if opt.startswith("-m"):
             module = opt[2:] or (args.pop(0) if args else "")
             if module in ("pytest", "unittest"):
@@ -147,7 +348,7 @@ def python_job(args: list[str], stdin: str | None) -> bool:
             return True
         if opt in ("-W", "-X") and args:
             args.pop(0)
-    return not probe(stdin)
+    return not probe(command.stdin, cwd, command.literal_stdin)
 
 
 def skip_options(args: list[str], with_value: set[str]) -> list[str]:
@@ -159,7 +360,7 @@ def skip_options(args: list[str], with_value: set[str]) -> list[str]:
     return args
 
 
-def needs_scope(command: Command, depth: int) -> bool:
+def needs_scope(command: Command, depth: int, cwd: str | None = None) -> bool:
     args = command.args
     while args:
         exe, *args = args
@@ -179,7 +380,7 @@ def needs_scope(command: Command, depth: int) -> bool:
             if args[:1] != ["run"]:
                 return False
             if args[1:2] in (["-m"], ["--module"]):
-                return python_job(["-m", *args[2:]], command.stdin)
+                return python_job(["-m", *args[2:]], command)
             args = skip_options(args[1:], {"--with", "--python", "--project", "--directory", "--group", "-p"})
             if args and args[0].endswith(".py"):
                 return True
@@ -198,7 +399,10 @@ def needs_scope(command: Command, depth: int) -> bool:
         if name == "heavy-run":
             return False
         if re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", name):
-            return python_job(args, command.stdin)
+            # Wrappers can change directory before launching Python.
+            if command.args[0] != exe and command.args[:3] != ["uv", "run", exe]:
+                cwd = None
+            return python_job(args, command, cwd)
         if name in {"pytest", "py.test", "vitest", "jest"}:
             return full_tests(args)
         if name in {"torchrun", "accelerate", "deepspeed", "llama-cli"}:
@@ -229,15 +433,35 @@ def needs_scope(command: Command, depth: int) -> bool:
     return False
 
 
-def blocked(source: str, depth: int = 0) -> bool:
-    return depth < 8 and any(needs_scope(cmd, depth) for cmd in commands(source))
+def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
+    if depth >= 8:
+        return False
+    parts = commands(source)
+    if "\\\n" in source:
+        cwd = None
+    # Only the first command has a known cwd. A literal absolute cd with &&
+    # also establishes the next command's cwd, even if more commands follow.
+    next_cwd = None
+    if cwd and len(parts) > 1 and re.match(
+        r"""^\s*cd[ \t]+(?:--[ \t]+)?(?:/[\w./@+-]*|'/[^'\n]*'|"/[^"$`\\\n]*")[ \t]*&&""", source
+    ):
+        next_cwd = parts[0].args[-1]
+    for cmd in parts:
+        if needs_scope(cmd, depth, cwd):
+            return True
+        cwd, next_cwd = next_cwd, None
+    return False
 
 
 def decision(event: dict) -> dict | None:
     if event.get("tool_name") != "Bash" or event.get("hook_event_name") != "PreToolUse":
         return None
-    source = event.get("tool_input", {}).get("command")
-    if isinstance(source, str) and blocked(source):
+    tool = event.get("tool_input", {})
+    source = tool.get("command")
+    cwd = tool.get("workdir", tool.get("cwd", event.get("cwd")))
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        cwd = None
+    if isinstance(source, str) and blocked(source, cwd=cwd):
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
