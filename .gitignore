@@ -1,4 +1,4 @@
-# Allow-list: only original skills are tracked. Everything else here is a symlink to
+# Allow-list: only original skills and hooks are tracked. Everything else here is a symlink to
 # another package (korean-contracts, orchestrate), Anthropic's synced skills, a local copy
 # of a third-party skill (contract-review-questions, unlicensed upstream), or tool state.
 # A new original skill needs its own `!/<name>/` line.
@@ -7,6 +7,7 @@
 !/README.md
 !/address-pr-comments/
 !/cleanup-worktree/
+!/heavy-run/
 !/loop-pr-comments/
 
 # local backups and caches

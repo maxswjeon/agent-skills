@@ -1,0 +1,16 @@
+#!/bin/sh
+# One batch job per user manager, including its child processes.
+set -eu
+limit_gib=24
+if [ "$#" -eq 0 ] || [ "$1" = "--help" ]; then
+    printf '%s\n' 'heavy-run COMMAND [ARG ...]' \
+        "사용자별로 한 작업만 실행합니다. 명령과 자식 프로세스의 메모리 한도는 합계 ${limit_gib} GiB이고 스왑은 0입니다." \
+        'heavy-job.scope가 실행 중이면 추가 실행을 거부합니다.'
+    if [ "$#" -eq 0 ]; then exit 2; fi
+    exit 0
+fi
+
+exec systemd-run --user --scope --slice-inherit --collect \
+    --unit=heavy-job.scope --expand-environment=no \
+    -p "MemoryMax=${limit_gib}G" -p MemorySwapMax=0 -p OOMPolicy=kill \
+    -- "$@"

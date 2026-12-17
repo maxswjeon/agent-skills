@@ -18,6 +18,11 @@ git clone https://github.com/maxswjeon/agent-skills ~/.claude/skills
 
 The PR skills need Python 3.10+ (standard library only) and an authenticated `gh`; they run on Linux, macOS and Windows. Their scripts have `--self-test`.
 
+## Optional Linux hooks
+
+[heavy-run](heavy-run/) adds a shared Codex and Claude Code `PreToolUse` hook for
+memory-intensive shell jobs. It requires an explicit install on each host.
+
 ## Adding a skill
 
 `.gitignore` is an allow-list: add a `!/<skill>/` line for each new skill directory.
