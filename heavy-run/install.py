@@ -1,4 +1,4 @@
-"""Install the shared heavy-run wrapper and PreToolUse guard for Codex and Claude."""
+"""Install the shared run wrappers and PreToolUse guard for Codex and Claude."""
 import argparse
 import json
 import os
@@ -87,7 +87,9 @@ def main() -> int:
         if not args.uninstall:
             for name, dest, mode in (
                 ("heavy-run", ".local/bin/heavy-run", 0o755),
+                ("heavy-run", ".local/bin/light-run", 0o755),
                 ("guard.py", ".local/libexec/heavy-run/guard.py", 0o644),
+                ("stats.py", ".local/libexec/heavy-run/stats.py", 0o644),
             ):
                 path = home / dest
                 data = (source / name).read_bytes()

@@ -7,15 +7,26 @@ import stat
 import sys
 import warnings
 from dataclasses import dataclass, field
+from enum import IntEnum
 from pathlib import Path
 
-RETRY = (
-    'This job needs the shared 24 GiB, zero-swap scope. Retry with '
-    '"$HOME/.local/bin/heavy-run" before the outer command. For a pipeline, use '
-    '"$HOME/.local/bin/heavy-run" bash -o pipefail -c \'...\'. '
-    'If busy, wait. If the user bus is blocked, request normal approval for the '
-    'wrapped command. Never retry without the limit.'
-)
+
+class Scope(IntEnum):
+    DIRECT = 0
+    LIGHT = 1
+    HEAVY = 2
+
+
+def retry(scope: Scope) -> str:
+    runner, limit = ("light-run", 1) if scope == Scope.LIGHT else ("heavy-run", 24)
+    return (
+        f'This job needs the shared {limit} GiB, zero-swap scope. Use '
+        f'"$HOME/.local/bin/{runner}" once before the outer command, replacing any '
+        f'other job wrapper. For a pipeline use "$HOME/.local/bin/{runner}" '
+        "bash -o pipefail -c '...'. If busy, wait. If the user bus is blocked, "
+        "request approval for the wrapped command. Never retry without the limit. "
+        "After OOM check for partial writes before retrying."
+    )
 
 # Keep quoted arguments together, including multiline shell programs. A here-doc
 # is input to its declaring command, never a new series of shell commands.
@@ -109,6 +120,7 @@ MAX_SAMPLE = 4096
 LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "tmpfs", "overlay"}
 NUMBER = object()  # An observed value must never be used as a literal read or replace count.
 METADATA = object()
+JSON_VALUE = object()
 
 
 def local_file_size(path: str, cwd: str) -> int | None:
@@ -157,17 +169,47 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
     read_path = write_path = None
     reads = 0
     handles = 0
+    query = json_read = False
 
     def require(ok: bool) -> None:
         if not ok:
             raise ValueError
 
     def value(node: ast.expr) -> object:
-        nonlocal read_path, write_path, reads, handles
+        nonlocal read_path, write_path, reads, handles, query, json_read
         if isinstance(node, ast.Constant) and type(node.value) in (int, str):
             return node.value
         if isinstance(node, ast.Name):
             return bindings[node.id]
+        if isinstance(node, ast.Subscript):
+            source = value(node.value)
+            if source is JSON_VALUE:
+                require(type(value(node.slice)) in (str, int))
+                return JSON_VALUE
+            if not isinstance(source, Text) or not isinstance(node.slice, ast.Slice):
+                raise TypeError
+            require(node.slice.step is None)
+            start = value(node.slice.lower) if node.slice.lower else 0
+            stop = value(node.slice.upper) if node.slice.upper else NUMBER
+            require(all(type(i) is int or i is NUMBER for i in (start, stop)))
+            limit = source.limit
+            if type(start) is int and type(stop) is int and start >= 0 and stop >= 0:
+                limit = min(limit, max(0, stop - start))
+            query = True
+            return Text(limit, source.changed)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+            left, right = value(node.left), value(node.right)
+            if all(type(i) is int or i is NUMBER for i in (left, right)):
+                return NUMBER
+            require(isinstance(node.op, ast.Add))
+            if isinstance(left, str) and isinstance(right, str):
+                require(len(left) + len(right) <= 8192)
+                return left + right
+            if not isinstance(left, (Text, str)) or not isinstance(right, (Text, str)):
+                raise TypeError
+            limit = sum(len(i) if isinstance(i, str) else i.limit for i in (left, right))
+            require(limit <= MAX_TEXT)
+            return Text(limit, changed=True)
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
             a, b = value(node.left), value(node.comparators[0])
             require((isinstance(a, str) and isinstance(b, Text) and isinstance(node.ops[0], (ast.In, ast.NotIn)))
@@ -184,6 +226,20 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
         for kw in node.keywords:
             require(kw.arg == "encoding" and value(kw.value) in ("utf-8", "utf8", "UTF-8"))
         func = ast.unparse(node.func)
+        if func in {"json.load", "json.loads"}:
+            require("json" in imported and len(args) == 1 and not node.keywords and not json_read)
+            source = args[0]
+            if func == "json.load":
+                if not isinstance(source, File) or source.mode not in {"r", "rt", "rb"}:
+                    raise TypeError
+                require(not reads)
+                handles -= 1
+                reads += 1
+                read_path = source.path
+            else:
+                require(isinstance(source, Text) and not source.changed and read_path is not None)
+            json_read = True
+            return JSON_VALUE
         if func in {"os.getcwd", "platform.python_version", "Path.cwd", "pathlib.Path.cwd"}:
             require(func.split(".")[0] in imported and not args and not node.keywords)
             return METADATA
@@ -191,7 +247,9 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
             require(all(not isinstance(arg, Text) or arg.limit <= MAX_SAMPLE for arg in args))
             return None
         if func == "len":
-            require(len(args) == 1 and isinstance(args[0], (Text, str)))
+            require(len(args) == 1 and (isinstance(args[0], (Text, str)) or args[0] is JSON_VALUE))
+            if isinstance(args[0], Text):
+                query = True
             return NUMBER
         if func in {"open", "Path", "pathlib.Path"}:
             require(1 <= len(args) <= 2 and isinstance(args[0], str) and bool(args[0]))
@@ -212,6 +270,9 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
             obj: object = File("", "stdin")
         else:
             obj = value(node.func.value)
+        if obj is JSON_VALUE:
+            require(op == "get" and 1 <= len(args) <= 2 and all(type(i) in (int, str) for i in args))
+            return JSON_VALUE
         if isinstance(obj, File):
             if obj.mode not in {"path", "stdin"}:
                 handles -= 1
@@ -240,6 +301,10 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
             raise TypeError
         if op == "count" and len(args) == 1 and isinstance(args[0], str):
             return NUMBER
+        if op in {"index", "find", "rindex", "rfind"}:
+            require(1 <= len(args) <= 3 and type(args[0]) is str)
+            require(all(type(i) is int or i is NUMBER for i in args[1:]))
+            return NUMBER
         require(op == "replace" and len(args) in (2, 3))
         old, new = args[:2]
         if not isinstance(old, str) or not old or not isinstance(new, str):
@@ -258,7 +323,7 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
         for s in tree.body:
             if isinstance(s, ast.Import):
                 for alias in s.names:
-                    require(alias.name in {"sys", "os", "pathlib", "platform"} and alias.asname is None)
+                    require(alias.name in {"sys", "os", "pathlib", "platform", "json"} and alias.asname is None)
                     imported.add(alias.name)
             elif isinstance(s, ast.ImportFrom):
                 require(s.module == "pathlib" and not s.level and len(s.names) == 1)
@@ -266,7 +331,7 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
                 imported.add("Path")
             elif isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
                 name = s.targets[0].id
-                require(name not in {"open", "Path", "pathlib", "sys", "os", "platform", "print", "len"})
+                require(name not in {"open", "Path", "pathlib", "sys", "os", "platform", "print", "len", "json"})
                 bindings[name] = value(s.value)
             elif isinstance(s, ast.Assert):
                 value(s.test)
@@ -280,7 +345,7 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
             return False
         if read_path is None:
             return True
-        if read_path != write_path or not cwd:
+        if not cwd or (write_path != read_path and not ((query or json_read) and write_path is None)):
             return False
         target = Path(cwd) / read_path
         if target.anchor != "/" or ".." in target.parts or len(target.parts) < 2:
@@ -293,22 +358,84 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
         return False
 
 
-def probe(code: str | None, cwd: str | None = None, literal: bool = False) -> bool:
-    if code is None or len(code) > 8192:
-        return False
+HEAVY_MODULES = {
+    "asyncio", "concurrent", "ctypes", "gzip", "importlib", "lzma", "multiprocessing",
+    "pickle", "runpy", "sqlite3", "subprocess", "tarfile", "urllib", "zipfile",
+}
+HEAVY_CALLS = {
+    "eval", "exec", "compile", "__import__", "import_module", "system", "popen", "Popen",
+    "spawn", "glob", "iglob", "rglob", "walk", "scandir", "listdir", "iterdir",
+    "readlines", "fetchall", "load_model", "read_csv", "read_parquet", "input",
+}
+
+
+def call_name(node: ast.Call) -> str:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return ""
+
+
+def heavy_inline(tree: ast.Module) -> bool:
+    """Reserve the large scope for batch work, opaque execution and unbounded streams."""
+    inputs = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+            for name in modules:
+                root = name.split(".")[0]
+                if root in HEAVY_MODULES or root not in sys.stdlib_module_names:
+                    return True
+        if isinstance(node, ast.Attribute) and node.attr == "stdin":
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Pow, ast.LShift)):
+            return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)) and any(
+            isinstance(n, ast.Call) and call_name(n) in {"open", "read_text", "read_bytes"}
+            for n in ast.walk(node)
+        ):
+            return True
+        if isinstance(node, ast.Call):
+            op = call_name(node)
+            if not op or op in HEAVY_CALLS:
+                return True
+            if op in {"read", "read_bytes", "read_text", "load"}:
+                inputs += 1
+                if inputs > 1:
+                    return True
+            if op in {"range", "bytes", "bytearray"} and any(
+                isinstance(a, ast.Constant) and type(a.value) is int and a.value >= 1_000_000
+                for a in node.args
+            ):
+                return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult) and any(
+            isinstance(a, ast.Constant) and type(a.value) is int and a.value >= 1_000_000
+            for a in (node.left, node.right)
+        ):
+            return True
+    return False
+
+
+def inline_scope(code: str | None, cwd: str | None = None, literal: bool = False) -> Scope:
+    if code is None or len(code) > 32768:
+        return Scope.HEAVY
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             warnings.simplefilter("ignore", DeprecationWarning)
             tree = ast.parse(code)
         if len(code) <= 1024 and metadata_probe(tree):
-            return True
+            return Scope.DIRECT
         # A quoted here-doc delimiter disables shell expansion throughout its body.
         if not literal and ("$" in code or "`" in code):
-            return False
-        return bounded_inline(tree, cwd)
+            return Scope.HEAVY
+        if len(code) <= 8192 and bounded_inline(tree, cwd):
+            return Scope.DIRECT
+        return Scope.HEAVY if heavy_inline(tree) else Scope.LIGHT
     except (SyntaxError, ValueError, RecursionError):
-        return False
+        return Scope.HEAVY
 
 
 def full_tests(args: list[str]) -> bool:
@@ -325,30 +452,32 @@ def full_tests(args: list[str]) -> bool:
     return len(files) != 1
 
 
-def python_job(args: list[str], command: Command, cwd: str | None = None) -> bool:
+def python_job(args: list[str], command: Command, cwd: str | None = None) -> Scope:
     while args:
         opt, *args = args
         if opt in ("--version", "-V", "-VV", "--help", "-h"):
-            return False
+            return Scope.DIRECT
         if inline := re.fullmatch(r"-[BIOSquv]*c(.*)", opt, re.DOTALL):
-            return not probe(inline[1] or (args[0] if args else None), cwd)
+            return inline_scope(inline[1] or (args[0] if args else None), cwd)
         if opt.startswith("-m"):
             module = opt[2:] or (args.pop(0) if args else "")
             if module in ("pytest", "unittest"):
                 if module == "unittest" and any(a.startswith(("tests.", "test_")) for a in args):
-                    return False
-                return full_tests(args)
-            return module not in {
+                    return Scope.DIRECT
+                return Scope.HEAVY if full_tests(args) else Scope.DIRECT
+            if module == "json.tool" and args and not args[0].startswith("-"):
+                return Scope.LIGHT
+            return Scope.DIRECT if module in {
                 "pip", "venv", "ruff", "mypy", "py_compile", "compileall",
                 "platform", "site", "http.server", "pydoc",
-            }
+            } else Scope.HEAVY
         if opt == "-":
             break
         if not opt.startswith("-") or opt == "--":
-            return True
+            return Scope.HEAVY
         if opt in ("-W", "-X") and args:
             args.pop(0)
-    return not probe(command.stdin, cwd, command.literal_stdin)
+    return inline_scope(command.stdin, cwd, command.literal_stdin)
 
 
 def skip_options(args: list[str], with_value: set[str]) -> list[str]:
@@ -360,7 +489,7 @@ def skip_options(args: list[str], with_value: set[str]) -> list[str]:
     return args
 
 
-def needs_scope(command: Command, depth: int, cwd: str | None = None) -> bool:
+def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope:
     args = command.args
     while args:
         exe, *args = args
@@ -368,7 +497,7 @@ def needs_scope(command: Command, depth: int, cwd: str | None = None) -> bool:
         if re.match(r"^[A-Za-z_]\w*=", exe) or exe in {"if", "then", "do", "elif", "else", "{", "!"}:
             continue
         if name == "command" and args and args[0] in {"-v", "-V"}:
-            return False
+            return Scope.DIRECT
         if name in {"command", "exec", "env", "time", "nice", "sudo", "nohup", "xargs"}:
             args = skip_options(args, {"-u", "-C", "-n", "-P", "-I", "-o", "--chdir"})
             continue
@@ -378,12 +507,12 @@ def needs_scope(command: Command, depth: int, cwd: str | None = None) -> bool:
         if name == "uv":
             args = skip_options(args, {"--project", "--directory"})
             if args[:1] != ["run"]:
-                return False
+                return Scope.DIRECT
             if args[1:2] in (["-m"], ["--module"]):
                 return python_job(["-m", *args[2:]], command)
             args = skip_options(args[1:], {"--with", "--python", "--project", "--directory", "--group", "-p"})
             if args and args[0].endswith(".py"):
-                return True
+                return Scope.HEAVY
             continue
         if name in {"poetry", "pipenv"} and args[:1] == ["run"]:
             args = args[1:]
@@ -392,21 +521,27 @@ def needs_scope(command: Command, depth: int, cwd: str | None = None) -> bool:
             while args and args[0].startswith("-"):
                 option, *args = args
                 if "c" in option[1:] and not option.startswith("--") and args:
-                    return blocked(args[0], depth + 1)
+                    return required_scope(args[0], depth + 1)
                 if option in {"-o", "-O", "--rcfile", "--init-file"}:
                     args = args[1:]
-            return bool(command.stdin and blocked(command.stdin, depth + 1))
+            return required_scope(command.stdin, depth + 1) if command.stdin else Scope.DIRECT
         if name == "heavy-run":
-            return False
+            return Scope.DIRECT
+        if name == "light-run":
+            if depth >= 8:
+                return Scope.HEAVY
+            inner = Command(args, command.stdin, command.literal_stdin)
+            scope = command_scope(inner, depth + 1)
+            return Scope.HEAVY if scope == Scope.HEAVY else Scope.DIRECT
         if re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", name):
             # Wrappers can change directory before launching Python.
             if command.args[0] != exe and command.args[:3] != ["uv", "run", exe]:
                 cwd = None
             return python_job(args, command, cwd)
         if name in {"pytest", "py.test", "vitest", "jest"}:
-            return full_tests(args)
+            return Scope.HEAVY if full_tests(args) else Scope.DIRECT
         if name in {"torchrun", "accelerate", "deepspeed", "llama-cli"}:
-            return not any(a in ("--help", "--version", "-h") for a in args)
+            return Scope.DIRECT if any(a in ("--help", "--version", "-h") for a in args) else Scope.HEAVY
         if name in {"pnpm", "npm", "yarn", "bun", "npx", "turbo", "cargo", "go", "nx", "playwright"}:
             values = {"--filter", "-F", "-C", "--dir", "--workspace", "--prefix"}
             if name == "npm":
@@ -415,27 +550,28 @@ def needs_scope(command: Command, depth: int, cwd: str | None = None) -> bool:
             if args and args[0] in {"run", "run-script", "exec", "x", "dlx"}:
                 args = skip_options(args[1:], set())
             if not args:
-                return False
+                return Scope.DIRECT
             task, *args = args
             if task in {"vitest", "jest", "test", "check:test"} or task.startswith("test:"):
-                return full_tests(args)
+                return Scope.HEAVY if full_tests(args) else Scope.DIRECT
             if task in {"turbo", "nx", "vite", "next", "tsc", "python", "pytest", "playwright"}:
                 args.insert(0, task)
                 continue
-            return task == "build" or task.startswith("build:")
+            return Scope.HEAVY if task == "build" or task.startswith("build:") else Scope.DIRECT
         if name in {"make", "ninja"}:
-            return not args or any(a in ("all", "build") or a.startswith("-j") for a in args)
+            build = not args or any(a in ("all", "build") or a.startswith("-j") for a in args)
+            return Scope.HEAVY if build else Scope.DIRECT
         if name in {"vite", "next", "cmake"}:
-            return args[:1] in (["build"], ["--build"])
+            return Scope.HEAVY if args[:1] in (["build"], ["--build"]) else Scope.DIRECT
         if name == "tsc":
-            return "-b" in args or "--build" in args
-        return False
-    return False
+            return Scope.HEAVY if "-b" in args or "--build" in args else Scope.DIRECT
+        return Scope.DIRECT
+    return Scope.DIRECT
 
 
-def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
+def required_scope(source: str, depth: int = 0, cwd: str | None = None) -> Scope:
     if depth >= 8:
-        return False
+        return Scope.HEAVY
     parts = commands(source)
     if "\\\n" in source:
         cwd = None
@@ -446,11 +582,17 @@ def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
         r"""^\s*cd[ \t]+(?:--[ \t]+)?(?:/[\w./@+-]*|'/[^'\n]*'|"/[^"$`\\\n]*")[ \t]*&&""", source
     ):
         next_cwd = parts[0].args[-1]
+    scope = Scope.DIRECT
     for cmd in parts:
-        if needs_scope(cmd, depth, cwd):
-            return True
+        scope = max(scope, command_scope(cmd, depth, cwd))
+        if scope == Scope.HEAVY:
+            break
         cwd, next_cwd = next_cwd, None
-    return False
+    return scope
+
+
+def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
+    return required_scope(source, depth, cwd) != Scope.DIRECT
 
 
 def decision(event: dict) -> dict | None:
@@ -461,11 +603,12 @@ def decision(event: dict) -> dict | None:
     cwd = tool.get("workdir", tool.get("cwd", event.get("cwd")))
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         cwd = None
-    if isinstance(source, str) and blocked(source, cwd=cwd):
+    scope = required_scope(source, cwd=cwd) if isinstance(source, str) else Scope.DIRECT
+    if scope != Scope.DIRECT:
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": RETRY,
+            "permissionDecisionReason": retry(scope),
         }}
     return None
 

@@ -26,6 +26,7 @@ class InstallerTest(unittest.TestCase):
         (self.package / "install.py").write_bytes((PACKAGE / "install.py").read_bytes())
         (self.package / "heavy-run").write_bytes(b"#!/bin/sh\nexec true\n")
         (self.package / "guard.py").write_bytes(b"#!/usr/bin/python3\n")
+        (self.package / "stats.py").write_bytes((PACKAGE / "stats.py").read_bytes())
         self.extra = self.home / ".claude-work"
         codex = self.home / ".codex/hooks.json"
         claude = self.home / ".claude/settings.json"
@@ -55,8 +56,11 @@ class InstallerTest(unittest.TestCase):
     def test_install_check_idempotence_and_uninstall(self) -> None:
         self.run_installer()
         self.assertEqual((self.home / ".local/bin/heavy-run").read_bytes(), (self.package / "heavy-run").read_bytes())
+        self.assertEqual((self.home / ".local/bin/light-run").read_bytes(), (self.package / "heavy-run").read_bytes())
         self.assertEqual(stat.S_IMODE((self.home / ".local/bin/heavy-run").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.home / ".local/bin/light-run").stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE((self.home / ".local/libexec/heavy-run/guard.py").stat().st_mode), 0o644)
+        self.assertEqual((self.home / ".local/libexec/heavy-run/stats.py").read_bytes(), (PACKAGE / "stats.py").read_bytes())
         codex = self.home / ".codex/hooks.json"
         claude = self.home / ".claude/settings.json"
         extra = self.extra / "settings.json"
@@ -67,10 +71,14 @@ class InstallerTest(unittest.TestCase):
         self.run_installer()
         self.assertEqual(snapshots, {path: path.read_bytes() for path in snapshots})
         self.run_installer("--check")
+        (self.home / ".local/bin/light-run").unlink()
+        self.assertNotEqual(self.run_installer("--check", check=False).returncode, 0)
+        self.run_installer()
         self.run_installer("--uninstall")
         self.assertEqual(self.document(codex)["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "keep")
         self.assertFalse(self.document(claude)["hooks"]["PreToolUse"])
         self.assertTrue((self.home / ".local/bin/heavy-run").exists())
+        self.assertTrue((self.home / ".local/bin/light-run").exists())
         self.assertTrue((self.home / ".local/libexec/heavy-run/guard.py").exists())
         self.assertNotEqual(self.run_installer("--check", check=False).returncode, 0)
         backup_dir = self.home / ".local/state/heavy-run"
