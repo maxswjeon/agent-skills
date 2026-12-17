@@ -607,6 +607,9 @@ def required_scope(source: str, depth: int = 0, cwd: str | None = None) -> Scope
     parts = commands(source)
     if "\\\n" in source:
         cwd = None
+    # A retry inside bash -c loses the outer cwd. For a mixed command, a
+    # file check that passed here can require a light slot on that retry.
+    check_retry = cwd is not None and len(parts) > 1
     # Only the first command has a known cwd. A literal absolute cd with &&
     # also establishes the next command's cwd, even if more commands follow.
     next_cwd = None
@@ -620,6 +623,8 @@ def required_scope(source: str, depth: int = 0, cwd: str | None = None) -> Scope
         if scope == Scope.HEAVY:
             break
         cwd, next_cwd = next_cwd, None
+    if check_retry and scope == Scope.MICRO:
+        return max(scope, required_scope(source, depth, None))
     return scope
 
 

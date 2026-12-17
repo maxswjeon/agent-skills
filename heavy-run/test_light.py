@@ -109,6 +109,12 @@ class RoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as cwd:
             path = Path(cwd) / "file"
             path.write_text('{"a":[1]}')
+            query = inline('import json; print(json.load(open("file"))["a"])')
+            micro = inline("import json; print(json.dumps([1]))")
+            mixed = f"cd {shlex.quote(cwd)} && {query} && {micro}"
+            self.assertEqual(self.route(mixed, cwd), "light-run")
+            self.assertEqual(self.route("light-run bash -o pipefail -c " + shlex.quote(mixed), cwd), "direct")
+            self.assertEqual(self.route(micro + " | cat", cwd), "micro-run")
             for source in [
                 'import json; d=json.load(open("file")); print(d["a"][0])',
                 'import json; from pathlib import Path; d=json.loads(Path("file").read_text()); print(len(d))',
