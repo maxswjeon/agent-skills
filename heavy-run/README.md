@@ -1,21 +1,26 @@
-# heavy-run and light-run
+# Memory limits for Codex and Claude Code
 
 This optional hook asks Codex and Claude Code to retry a shell command in
 the appropriate systemd scope. Each limit includes the job's children.
 
-| Command | Scope | Memory | Swap | Typical use |
-| --- | --- | ---: | ---: | --- |
-| Direct | Existing agent scope | No additional limit | Unchanged | Small probes and focused tests |
-| `light-run` | `light-job.scope` | 1 GiB | 0 | Routine inline Python, local JSON transformations and edits |
-| `heavy-run` | `heavy-job.scope` | 24 GiB | 0 | Data libraries, unbounded streams, models, builds and test suites |
+| Command | Concurrent jobs per user | Memory per job | Typical use |
+| --- | ---: | ---: | --- |
+| Direct | No extra limit | Existing agent scope | Small probes and focused tests |
+| `micro-run` | 8 | 256 MiB | Short, in-memory standard library transformations |
+| `light-run` | 4 | 1 GiB | Inline loops, local JSON transformations and single-file edits |
+| `medium-run` | 2 | 4 GiB | Directory scans, multiple reads, SQLite and known bounded scripts |
+| `heavy-run` | 1 | 24 GiB | Large data processing, models, builds and test suites |
 
-Each user can run one job of each size at once. Together their limits total
-25 GiB. Neither scope reserves memory in advance.
+All 15 job scopes have zero swap. Their limits add up to 38 GiB. They do
+not reserve memory in advance. The host and parent slices may run out of
+memory before every job reaches its limit. The count applies across all the
+user's agent sessions. The first scope of each size is named, for example,
+`light-job.scope`, followed by `light-job-2.scope` through `light-job-4.scope`.
 
 ## Install on a Linux host
 
 Use a host with cgroup v2 memory controls, a working systemd user manager,
-`systemd-run` with `--slice-inherit` and `--expand-environment=no`, and Python
+`systemd-run` with `--slice-inherit` and `--expand-environment=no`, `/usr/bin/flock`, and Python
 3.10 or later at `/usr/bin/python3`. Review the scripts first. From this directory run
 
 ```sh
@@ -23,8 +28,8 @@ Use a host with cgroup v2 memory controls, a working systemd user manager,
 /usr/bin/python3 -I install.py --check
 ```
 
-The installer copies the same wrapper to `~/.local/bin/heavy-run` and
-`~/.local/bin/light-run`. The filename selects the scope. The guard and
+The installer copies the same wrapper to four names in `~/.local/bin/`.
+The filename selects the scope. The guard and
 accounting helper live in `~/.local/libexec/heavy-run/`. Reinstall after reviewing updates.
 It adds one Bash matcher to the user's Codex `hooks.json` and Claude
 `settings.json`, respecting `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Add
@@ -44,12 +49,17 @@ never executes input, rewrites commands, or grants permission. Other requests
 get no decision. Put the wrapper around the outer command once.
 
 ```sh
+"$HOME/.local/bin/micro-run" python -c 'import json; print(json.dumps([1,2]))'
 "$HOME/.local/bin/light-run" python -m json.tool config.json
+"$HOME/.local/bin/medium-run" python scan.py
 "$HOME/.local/bin/heavy-run" uv run python batch.py
 "$HOME/.local/bin/heavy-run" bash -o pipefail -c 'python make_data.py | python process.py'
 ```
 
-Wait if the scope is busy. If the sandbox denies user bus access, request
+The wrapper checks each slot of its size before starting the command.
+If every slot is busy, it prints a diagnostic and exits with status 75.
+Wait for an opening in that tier. A child program can also return 75, so
+check the diagnostic before retrying. If the sandbox denies user bus access, request
 approval for the wrapped command. Check for partial writes after OOM before
 retrying. Reduce parallelism or batch size where possible. A failed job is
 never replayed automatically. Keep the wrapper around the entire pipeline,
@@ -88,10 +98,16 @@ mounts, special files and ambiguous directory changes. A leading
 Later commands in the request still get checked. A file may change between
 the check and execution. Only jobs inside the scope get the memory limit.
 
-Other ordinary inline Python snippets up to 32,768 characters use `light-run`.
-Use `heavy-run` for large inputs, file batches, Python scripts, unbounded
-standard input, dynamic execution, data libraries and model loading. The
-hook checks the contents of a `light-run` command for recognized heavy work.
+Other short in-memory operations up to 4,096 source characters can use
+`micro-run`. Ordinary loops, single-file operations and longer inline Python
+up to 32,768 characters normally use `light-run`. Standard library directory
+scans, repeated file reads, archive work and SQLite queries typically use
+`medium-run`. Use `heavy-run` for large or unknown inputs, unbounded standard
+input, dynamic execution, data libraries and model loading. Python script
+files default to `heavy-run`. For a reviewed file that fits in 4 GiB the
+agent can explicitly use `medium-run python script.py`. The hook cannot
+inspect its contents. Select the larger tier when uncertain.
+The hook checks smaller wrappers for recognizable larger tasks.
 The model chooses the wrapper up front. The hook can request a corrected
 command if it misses one.
 
@@ -102,7 +118,7 @@ command if it misses one.
 "$HOME/.local/bin/heavy-run" --stats --since "30 days ago"
 ```
 
-Both commands summarize the two scopes from the current user's systemd
+All four wrappers summarize all slots by tier from the current user's systemd
 journal. The default window is seven days. The helper requests only unit
 names, invocation identifiers, results and peak memory, emits aggregate
 counts and bytes, and writes no log files. Some invocations have no peak

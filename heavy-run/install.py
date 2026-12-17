@@ -86,8 +86,8 @@ def main() -> int:
     try:
         if not args.uninstall:
             for name, dest, mode in (
-                ("heavy-run", ".local/bin/heavy-run", 0o755),
-                ("heavy-run", ".local/bin/light-run", 0o755),
+                *(("heavy-run", f".local/bin/{tier}-run", 0o755)
+                  for tier in ("micro", "light", "medium", "heavy")),
                 ("guard.py", ".local/libexec/heavy-run/guard.py", 0o644),
                 ("stats.py", ".local/libexec/heavy-run/stats.py", 0o644),
             ):

@@ -1,4 +1,4 @@
-"""Three-way routing. Commands are hook data only."""
+"""Memory tier routing. Commands are hook data only."""
 import shlex
 import tempfile
 import unittest
@@ -23,18 +23,18 @@ class RoutingTest(unittest.TestCase):
         self.assertNotIn("updatedInput", output)
         reason = output["permissionDecisionReason"]
         self.assertNotIn("PRIVATE_TEXT", reason)
-        runner = "light-run" if "light-run" in reason else "heavy-run"
+        limits = {"micro-run": "256 MiB", "light-run": "1 GiB",
+                  "medium-run": "4 GiB", "heavy-run": "24 GiB"}
+        runner, = [name for name in limits if name in reason]
         self.assertIn(f'"$HOME/.local/bin/{runner}"', reason)
-        self.assertIn("1 GiB" if runner == "light-run" else "24 GiB", reason)
+        self.assertIn(limits[runner], reason)
         return runner
 
     def test_light(self) -> None:
         for command in [
             inline('import json; d=json.load(open("data.json")); print([k for k in d])'),
             inline('from pathlib import Path; p=Path("a"); p.write_text(p.read_text().upper())'),
-            inline('import re; print(re.sub("x", "y", "PRIVATE_TEXT"))'),
             "python - <<'PY'\nfor x in range(10): print(x)\nPY",
-            "uv run python -c 'import json; print(json.dumps([1,2]))'",
             "python -m json.tool file.json",
         ]:
             with self.subTest(command=command):
@@ -51,9 +51,8 @@ class RoutingTest(unittest.TestCase):
             inline("print('x' * 10**11)"), inline("print(list(range(100000000)))"),
             inline("import subprocess; subprocess.run(['build'])"),
             inline('exec(open("x").read())'),
-            inline('from pathlib import Path; print(list(Path(".").rglob("*")))'),
-            inline('for path in paths: print(open(path).read())'),
-            inline('print(open("a").read(),open("b").read())'),
+            inline('from sys import stdin; print(stdin.read())'),
+            inline('import sqlite3, torch; print(torch.__version__)'),
             "python batch.py", "python -m trainer", "python -", "pnpm build", "pytest",
         ]:
             with self.subTest(command=command):
@@ -61,8 +60,40 @@ class RoutingTest(unittest.TestCase):
                 self.assertEqual(self.route("light-run " + command), "heavy-run")
                 self.assertEqual(self.route("heavy-run " + command), "direct")
 
+    def test_parallel_tiers(self) -> None:
+        groups = {
+            "micro-run": [
+                inline('import re; print(re.sub("x", "y", "PRIVATE_TEXT"))'),
+                "uv run python -c 'import json; print(json.dumps([1,2]))'",
+            ],
+            "light-run": [inline('print(open("a").read().upper())')],
+            "medium-run": [
+                inline('import sqlite3; db=sqlite3.connect(":memory:")'),
+                inline('from pathlib import Path; print(list(Path(".").rglob("*")))'),
+                inline('for path in paths: print(open(path).read())'),
+                inline('print(open("a").read(),open("b").read())'),
+            ],
+            "heavy-run": ["python -m trainer", "pytest", "pnpm build"],
+        }
+        for index, (name, commands) in enumerate(groups.items()):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(self.route(command), name)
+                    for i, runner in enumerate(groups):
+                        expected = name if i < index else "direct"
+                        self.assertEqual(self.route(runner + " " + command), expected)
+                        pipeline = " bash -o pipefail -c " + shlex.quote(command + " | cat")
+                        self.assertEqual(self.route(runner + pipeline), expected)
+
+    def test_explicit_bounded_script(self) -> None:
+        self.assertEqual(self.route("python3 -I scan.py"), "heavy-run")
+        self.assertEqual(self.route("light-run python3 -I scan.py"), "heavy-run")
+        self.assertEqual(self.route("medium-run python3 -I scan.py"), "direct")
+        self.assertEqual(self.route("medium-run python3 -I scan.py && python train.py"), "heavy-run")
+        self.assertEqual(self.route("medium-run python -c 'import torch'"), "heavy-run")
+
     def test_pipeline_and_nested_shell(self) -> None:
-        light = inline('import json; print(json.dumps({"n":42}))')
+        light = inline('import json; print(json.load(open("input.json")).keys())')
         for command in [light + " | cat", "echo ok && " + light]:
             nested = "bash -o pipefail -c " + shlex.quote(command)
             self.assertEqual(self.route(nested), "light-run")

@@ -20,8 +20,8 @@ The PR skills need Python 3.10+ (standard library only) and an authenticated `gh
 
 ## Optional Linux hooks
 
-[heavy-run and light-run](heavy-run/) share a Codex and Claude Code `PreToolUse`
-hook for 24 GiB and 1 GiB shell jobs. Install them explicitly on each host.
+[Memory limits for shell jobs](heavy-run/) use one Codex and Claude Code `PreToolUse`
+hook for four job sizes, from 256 MiB to 24 GiB. Install them explicitly on each host.
 
 ## Adding a skill
 

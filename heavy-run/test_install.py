@@ -55,10 +55,10 @@ class InstallerTest(unittest.TestCase):
 
     def test_install_check_idempotence_and_uninstall(self) -> None:
         self.run_installer()
-        self.assertEqual((self.home / ".local/bin/heavy-run").read_bytes(), (self.package / "heavy-run").read_bytes())
-        self.assertEqual((self.home / ".local/bin/light-run").read_bytes(), (self.package / "heavy-run").read_bytes())
-        self.assertEqual(stat.S_IMODE((self.home / ".local/bin/heavy-run").stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE((self.home / ".local/bin/light-run").stat().st_mode), 0o755)
+        for name in ("micro-run", "light-run", "medium-run", "heavy-run"):
+            target = self.home / ".local/bin" / name
+            self.assertEqual(target.read_bytes(), (self.package / "heavy-run").read_bytes())
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE((self.home / ".local/libexec/heavy-run/guard.py").stat().st_mode), 0o644)
         self.assertEqual((self.home / ".local/libexec/heavy-run/stats.py").read_bytes(), (PACKAGE / "stats.py").read_bytes())
         codex = self.home / ".codex/hooks.json"

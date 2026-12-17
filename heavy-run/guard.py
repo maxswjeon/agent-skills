@@ -13,14 +13,23 @@ from pathlib import Path
 
 class Scope(IntEnum):
     DIRECT = 0
-    LIGHT = 1
-    HEAVY = 2
+    MICRO = 1
+    LIGHT = 2
+    MEDIUM = 3
+    HEAVY = 4
+
+
+LIMITS = {
+    Scope.MICRO: "256 MiB", Scope.LIGHT: "1 GiB",
+    Scope.MEDIUM: "4 GiB", Scope.HEAVY: "24 GiB",
+}
+WRAPPERS = {f"{scope.name.lower()}-run": scope for scope in LIMITS}
 
 
 def retry(scope: Scope) -> str:
-    runner, limit = ("light-run", 1) if scope == Scope.LIGHT else ("heavy-run", 24)
+    runner = f"{scope.name.lower()}-run"
     return (
-        f'This job needs the shared {limit} GiB, zero-swap scope. Use '
+        f'This job needs a {LIMITS[scope]}, zero-swap scope. Use '
         f'"$HOME/.local/bin/{runner}" once before the outer command, replacing any '
         f'other job wrapper. For a pipeline use "$HOME/.local/bin/{runner}" '
         "bash -o pipefail -c '...'. If busy, wait. If the user bus is blocked, "
@@ -359,13 +368,14 @@ def bounded_inline(tree: ast.Module, cwd: str | None) -> bool:
 
 
 HEAVY_MODULES = {
-    "asyncio", "concurrent", "ctypes", "gzip", "importlib", "lzma", "multiprocessing",
-    "pickle", "runpy", "sqlite3", "subprocess", "tarfile", "urllib", "zipfile",
+    "asyncio", "concurrent", "ctypes", "importlib", "multiprocessing",
+    "pickle", "runpy", "subprocess", "urllib",
 }
+MEDIUM_MODULES = {"bz2", "gzip", "lzma", "sqlite3", "tarfile", "zipfile"}
+MEDIUM_CALLS = {"glob", "iglob", "rglob", "walk", "scandir", "listdir", "iterdir", "readlines"}
 HEAVY_CALLS = {
     "eval", "exec", "compile", "__import__", "import_module", "system", "popen", "Popen",
-    "spawn", "glob", "iglob", "rglob", "walk", "scandir", "listdir", "iterdir",
-    "readlines", "fetchall", "load_model", "read_csv", "read_parquet", "input",
+    "spawn", "fetchall", "load_model", "read_csv", "read_parquet", "input",
 }
 
 
@@ -377,45 +387,57 @@ def call_name(node: ast.Call) -> str:
     return ""
 
 
-def heavy_inline(tree: ast.Module) -> bool:
-    """Reserve the large scope for batch work, opaque execution and unbounded streams."""
+def limited_inline(tree: ast.Module, length: int) -> Scope:
+    """Choose a minimum scope. Larger jobs may always request more memory."""
+    scope = Scope.MICRO if length <= 4096 else Scope.LIGHT
     inputs = 0
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and node.module == "sys" and any(
+                a.name in {"stdin", "__stdin__", "*"} for a in node.names
+            ):
+                return Scope.HEAVY
             modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
             for name in modules:
                 root = name.split(".")[0]
                 if root in HEAVY_MODULES or root not in sys.stdlib_module_names:
-                    return True
-        if isinstance(node, ast.Attribute) and node.attr == "stdin":
-            return True
+                    return Scope.HEAVY
+                if root in MEDIUM_MODULES:
+                    scope = Scope.MEDIUM
+        if isinstance(node, ast.Attribute) and node.attr in {"stdin", "__stdin__"}:
+            return Scope.HEAVY
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Pow, ast.LShift)):
-            return True
+            return Scope.HEAVY
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp,
-                             ast.DictComp, ast.GeneratorExp)) and any(
-            isinstance(n, ast.Call) and call_name(n) in {"open", "read_text", "read_bytes"}
-            for n in ast.walk(node)
-        ):
-            return True
+                             ast.DictComp, ast.GeneratorExp)):
+            scope = max(scope, Scope.LIGHT)
+            if any(isinstance(n, ast.Call) and call_name(n) in {"open", "read_text", "read_bytes"}
+                   for n in ast.walk(node)):
+                scope = Scope.MEDIUM
         if isinstance(node, ast.Call):
             op = call_name(node)
             if not op or op in HEAVY_CALLS:
-                return True
+                return Scope.HEAVY
+            if op in MEDIUM_CALLS:
+                scope = Scope.MEDIUM
+            if op in {"open", "read", "readline", "read_text", "read_bytes", "load",
+                      "write", "write_text", "write_bytes", "range", "bytes", "bytearray"}:
+                scope = max(scope, Scope.LIGHT)
             if op in {"read", "read_bytes", "read_text", "load"}:
                 inputs += 1
                 if inputs > 1:
-                    return True
+                    scope = Scope.MEDIUM
             if op in {"range", "bytes", "bytearray"} and any(
                 isinstance(a, ast.Constant) and type(a.value) is int and a.value >= 1_000_000
                 for a in node.args
             ):
-                return True
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult) and any(
-            isinstance(a, ast.Constant) and type(a.value) is int and a.value >= 1_000_000
-            for a in (node.left, node.right)
-        ):
-            return True
-    return False
+                return Scope.HEAVY
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            scope = max(scope, Scope.LIGHT)
+            if any(isinstance(a, ast.Constant) and type(a.value) is int and a.value >= 1_000_000
+                   for a in (node.left, node.right)):
+                return Scope.HEAVY
+    return scope
 
 
 def inline_scope(code: str | None, cwd: str | None = None, literal: bool = False) -> Scope:
@@ -433,7 +455,7 @@ def inline_scope(code: str | None, cwd: str | None = None, literal: bool = False
             return Scope.HEAVY
         if len(code) <= 8192 and bounded_inline(tree, cwd):
             return Scope.DIRECT
-        return Scope.HEAVY if heavy_inline(tree) else Scope.LIGHT
+        return limited_inline(tree, len(code))
     except (SyntaxError, ValueError, RecursionError):
         return Scope.HEAVY
 
@@ -525,14 +547,24 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
                 if option in {"-o", "-O", "--rcfile", "--init-file"}:
                     args = args[1:]
             return required_scope(command.stdin, depth + 1) if command.stdin else Scope.DIRECT
-        if name == "heavy-run":
-            return Scope.DIRECT
-        if name == "light-run":
+        if name in WRAPPERS:
+            available = WRAPPERS[name]
+            if available == Scope.HEAVY:
+                return Scope.DIRECT
+            # An explicit 4 GiB choice is suitable for a reviewed Python file
+            # of known size. Unknown files still default to 24 GiB unwrapped.
+            if (available == Scope.MEDIUM and args
+                    and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", os.path.basename(args[0]))):
+                files = args[1:]
+                while files and files[0] in {"-B", "-I", "-u", "-s", "-S"}:
+                    files = files[1:]
+                if files and not files[0].startswith("-") and files[0].endswith(".py"):
+                    return Scope.DIRECT
             if depth >= 8:
                 return Scope.HEAVY
             inner = Command(args, command.stdin, command.literal_stdin)
             scope = command_scope(inner, depth + 1)
-            return Scope.HEAVY if scope == Scope.HEAVY else Scope.DIRECT
+            return scope if scope > available else Scope.DIRECT
         if re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", name):
             # Wrappers can change directory before launching Python.
             if command.args[0] != exe and command.args[:3] != ["uv", "run", exe]:
