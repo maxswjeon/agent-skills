@@ -21,7 +21,8 @@ The PR skills need Python 3.10+ (standard library only) and an authenticated `gh
 ## Optional Linux hooks
 
 [Memory limits for shell jobs](heavy-run/) use one Codex and Claude Code `PreToolUse`
-hook for six job sizes, from 256 MiB to 24 GiB, with a shared 38 GiB budget.
+hook for six job sizes, from 256 MiB to 24 GiB. The optional shared systemd
+slice admits work by current usage and caps the group at 38 GiB.
 Install them explicitly on each host.
 
 ## Adding a skill

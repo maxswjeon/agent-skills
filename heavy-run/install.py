@@ -3,9 +3,16 @@ import argparse
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import admission
 
 COMMAND = '/usr/bin/python3 -I "$HOME/.local/libexec/heavy-run/guard.py"'
 HOOK = {"type": "command", "command": COMMAND, "timeout": 5}
@@ -86,6 +93,7 @@ def main() -> int:
     action.add_argument("--check", action="store_true", help="verify files and registrations without writing")
     action.add_argument("--uninstall", action="store_true", help="remove only hook registrations")
     parser.add_argument("--claude-dir", action="append", type=Path, default=[], help="additional Claude config directory")
+    parser.add_argument("--pool-parent", help="enable a single shared job slice under app.slice or a child")
     args = parser.parse_args()
     home = Path.home()
     source = Path(__file__).resolve().parent
@@ -95,8 +103,26 @@ def main() -> int:
     targets = dict.fromkeys(p.expanduser().resolve() for p in configs)
     changes: list[tuple[Path, bytes, int, bytes | None]] = []
     try:
+        pool = None
         if not args.uninstall:
+            marker = home / ".local/libexec/heavy-run/pool-name"
+            saved = marker.read_bytes() if marker.exists() else None
+            if args.pool_parent or saved is not None:
+                pool = (admission.pool_name(args.pool_parent) if args.pool_parent
+                        else marker.read_text().strip())
+                admission.pool_path(pool)
+                if saved is not None and saved.decode().strip() != pool:
+                    raise ValueError("drain the old pool and remove pool-name before changing its parent")
+                unit = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "systemd/user" / pool
+                old = unit.read_bytes() if unit.exists() else None
+                if old is not None and old != admission.UNIT.encode():
+                    raise ValueError(f"conflicting unit: {unit}")
+                if not old:
+                    changes.append((unit, admission.UNIT.encode(), 0o644, None))
+                if saved is None:
+                    changes.append((marker, (pool + "\n").encode(), 0o644, None))
             for name, dest, mode in (
+                ("admission.py", ".local/libexec/heavy-run/admission.py", 0o644),
                 ("history.py", ".local/libexec/heavy-run/history.py", 0o644),
                 ("capture.py", ".local/libexec/heavy-run/capture.py", 0o644),
                 ("measured_jobs.py", ".local/libexec/heavy-run/measured_jobs.py", 0o644),
@@ -126,11 +152,18 @@ def main() -> int:
             for path, *_ in changes:
                 print(f"Missing or different: {path}")
             if not changes:
+                if pool:
+                    admission.verify(admission.pool_path(pool))
                 print(f"Verified files and {len(targets)} hook registrations. Check trust in /hooks.")
             return int(bool(changes))
         for change in changes:
             replace(*change, state=home / ".local/state/heavy-run")
-    except (OSError, TypeError, ValueError) as error:
+        if pool:
+            admission.control("daemon-reload")
+            admission.control("start", pool)
+            admission.verify(admission.pool_path(pool))
+            print(f"Verified {pool}: high=34G max=38G swap=0")
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"heavy-run: {error}")
         return 2
     print(f"Updated {len(changes)} path(s).")

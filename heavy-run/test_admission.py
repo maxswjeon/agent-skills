@@ -1,0 +1,202 @@
+"""Regression cases for shared cgroup admission. No live systemd changes."""
+from __future__ import annotations
+
+import fcntl
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import admission
+import run_profiles as run
+from admission import GIB, HIGH, MAX, MIB, Usage
+
+
+class AdmissionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.pool = self.root / "pool"
+        self.pool.mkdir()
+        self.locks = self.root / "heavy-run"
+        self.locks.mkdir()
+        self.heavy = run.PROFILES["2xlarge-run"]
+        self.medium = run.PROFILES["medium-run"]
+
+    def test_observed_snapshot_admits_a_second_heavy_and_medium(self) -> None:
+        usage = Usage(4258336768, 0, 0, MAX, 32 * GIB, 0)
+        self.assertFalse(usage.reason(24 * GIB))
+        self.assertFalse(usage.reason(4 * GIB))
+        self.assertEqual((self.heavy.slots, self.medium.slots), (2, 4))
+        self.assertEqual(self.heavy.units[1], "heavy-job-2.scope")
+        self.assertEqual(self.medium.units[3], "medium-job-4.scope")
+
+    def test_boundaries_host_pressure_and_old_scopes(self) -> None:
+        request = 4 * GIB
+        u = Usage(HIGH - request, 0, 0, 48 * GIB, request, 0)
+        self.assertEqual(u.reason(request), "")
+        self.assertIn("threshold", Usage(HIGH - request, 1, 0, MAX, MAX, 0).reason(request))
+        self.assertIn("headroom", u.reason(request + 1))
+        self.assertIn("pressure", Usage(0, 0, 0, 0, MAX, 5).reason(request))
+        self.assertIn("legacy", Usage(0, 0, GIB, MAX, MAX, 0).reason(request))
+        self.assertIn("threshold", Usage(0, 0, 32 * GIB, 32 * GIB, MAX, 0).reason(request))
+
+    def test_early_job_and_invisible_lock_count_once(self) -> None:
+        unit = "heavy-job.scope"
+        (self.pool / unit).mkdir()
+        (self.pool / unit / "memory.current").write_text(str(GIB))
+        (self.pool / "memory.current").write_text(str(2 * GIB))
+        stamp = self.locks / f"{unit}.lock"
+        stamp.write_text(str(time.monotonic()))
+        with patch.object(admission, "headroom", return_value=(MAX, 0)), \
+                patch.object(admission, "legacy_memory", return_value=0):
+            fresh = admission.sample(self.pool, {unit, "medium-job.scope"}, run.UNIT_MIB, self.locks, {unit})
+            self.assertEqual((fresh.current, fresh.pending, fresh.outside), (2*GIB, 23*GIB, 4*GIB))
+            self.assertEqual((fresh.room, fresh.outside_current), (MAX-4*GIB, 4*GIB))
+            self.assertIn("headroom", fresh.reason(12*GIB))
+            self.assertTrue(fresh.reason(24 * GIB))
+            stamp.write_text(str(time.monotonic() - 10))
+            stable = admission.sample(self.pool, {unit}, run.UNIT_MIB, self.locks, {unit})
+            self.assertEqual(stable.pending, 0)
+            self.assertFalse(stable.reason(24 * GIB))
+
+    def test_wrong_memory_controller_values_never_enable_pool(self) -> None:
+        for key, wanted in (("memory.high", HIGH), ("memory.max", MAX), ("memory.swap.max", 0),
+                            ("memory.oom.group", 0)):
+            (self.pool / key).write_text(str(wanted))
+        admission.verify(self.pool)
+        for path in self.pool.iterdir():
+            saved = path.read_text()
+            path.write_text("max")
+            with self.assertRaises(ValueError):
+                admission.verify(self.pool)
+            path.write_text(saved)
+
+    def test_child_of_stricter_slice_stays_there(self) -> None:
+        with patch.object(admission, "CGROUP", self.root):
+            path = admission.pool_path(admission.pool_name("app-t3code-agents.slice"))
+            env = path.parent / "app-t3code-agents-example.slice"
+            env.mkdir(parents=True)
+            caller = "/" + str(env.relative_to(self.root)) + "/worker.scope"
+            for key in ("memory.max", "memory.high", "memory.swap.max"):
+                (env / key).write_text("max")
+            self.assertTrue(admission.compatible(path, caller))
+            (env / "memory.max").write_text(str(4 * GIB))
+            self.assertFalse(admission.compatible(path, caller))
+            self.assertFalse(admission.compatible(path, "/../worker.scope"))
+            self.assertFalse(admission.compatible(path, "/" + str(path.relative_to(self.root)) + "/job.scope"))
+
+    def test_headroom_uses_lowest_finite_ancestor(self) -> None:
+        parent = self.root / "ancestor"
+        pool = parent / "pool"
+        pool.mkdir(parents=True)
+        (parent / "memory.high").write_text(str(12*GIB))
+        (parent / "memory.max").write_text(str(14*GIB))
+        (parent / "memory.current").write_text(str(11*GIB))
+        with patch.object(admission, "CGROUP", self.root), patch.object(admission, "pressure", return_value=1):
+            room, psi = admission.headroom(pool)
+        self.assertLessEqual(room, GIB)
+        self.assertEqual(psi, 1)
+
+    def test_old_limits_reserved_while_smaller_jobs_can_fill_remaining_space(self) -> None:
+        original = Usage(0, 0, MAX, MAX, MAX, 0, 4*GIB, True)
+        self.assertIn("legacy", original.reason(256*MIB))
+        freed = Usage(0, 0, 36*GIB, 36*GIB, MAX, 0, 4*GIB, True)
+        self.assertFalse(freed.reason(GIB))
+        self.assertTrue(freed.reason(4*GIB))
+        # The child is capped at 14 GiB while one old 24 GiB job remains.
+        mixed = Usage(2*GIB, 0, 24*GIB, 36*GIB, MAX, 0, 4*GIB, True)
+        self.assertFalse(mixed.reason(8*GIB))
+        self.assertTrue(mixed.reason(16*GIB))
+
+    def test_never_lower_live_bridge_limit_and_verify_changes(self) -> None:
+        path = admission.bridge_path(self.pool)
+        path.mkdir()
+        maximum = path / "memory.max"
+        maximum.write_text(str(14*GIB))
+        (path / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        with patch.object(admission, "control") as ctl:
+            self.assertFalse(admission.bridge_limit(path, 8*GIB))
+            self.assertTrue(admission.bridge_limit(path, 14*GIB))
+            ctl.assert_not_called()
+            self.assertFalse(admission.bridge_limit(path, 16*GIB))
+            ctl.assert_called_once_with("set-property", "--runtime", path.name, f"MemoryMax={16*GIB}")
+
+    def test_final_legacy_exit_releases_child_capacity_and_routes_to_parent(self) -> None:
+        child = admission.bridge_path(self.pool)
+        child.mkdir()
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(run, "running_units", return_value={"medium-job.scope"}), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "sample", return_value=Usage(GIB, 0, 0, 4*GIB, MAX, 0)), \
+                patch.object(admission, "bridge_limit", return_value=True) as limit, \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+            self.assertEqual(run.reserve(self.medium, 0), ("medium-job-2.scope", "--slice=pool"))
+            limit.assert_called_once_with(child, MAX)
+
+    def test_bridge_cannot_lend_until_kernel_cap_is_verified(self) -> None:
+        view = Usage(2*GIB, 0, 24*GIB, 36*GIB, MAX, 0, 4*GIB, True)
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(run, "running_units", return_value={"heavy-job.scope","large-job.scope","medium-job.scope"}), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "sample", return_value=view), \
+                patch.object(admission, "bridge_limit", return_value=False) as limit, \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+            self.assertIsNone(run.reserve(self.medium, 0)[0])
+            limit.side_effect = OSError("manager unavailable")
+            self.assertIsNone(run.reserve(self.medium, 0)[0])
+            self.assertEqual(run.reserve(run.PROFILES["small-run"], 0)[1], "--slice=pool")
+            limit.side_effect = None
+            limit.return_value = True
+            self.assertEqual(run.reserve(self.medium, 0), ("medium-job-2.scope", "--slice=pool-drain.slice"))
+
+    def test_second_heavy_uses_pool_and_holds_distinct_slot(self) -> None:
+        fds: list[int] = []
+        real_dup = os.dup
+
+        def retain(fd: int) -> int:
+            new = real_dup(fd)
+            fds.append(new)
+            return new
+
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(run, "running_units", return_value={"heavy-job.scope"}), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "sample", return_value=Usage(GIB, 0, 0, 24*GIB, MAX, 0)), \
+                patch.object(os, "dup", side_effect=retain):
+            try:
+                self.assertEqual(run.reserve(self.heavy, 0), ("heavy-job-2.scope", "--slice=pool"))
+                self.assertIsNone(run.reserve(self.heavy, 0)[0])
+            finally:
+                for fd in fds:
+                    os.close(fd)
+
+    def test_wait_does_not_block_other_profiles_or_execute(self) -> None:
+        def check_free(_: float) -> None:
+            for name in ("admission", "heavy-job.scope", "medium-job.scope"):
+                with (self.locks / f"{name}.lock").open("a") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(run, "running_units", side_effect=[{"heavy-job.scope"}, set()]), \
+                patch.object(admission, "open_pool", return_value=None), \
+                patch.object(run.time, "sleep", side_effect=check_free) as wait, \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+            self.assertEqual(run.reserve(self.heavy, 1), ("heavy-job.scope", "--slice-inherit"))
+            wait.assert_called_once()
+
+    def test_pool_read_failure_preserves_nominal_policy(self) -> None:
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(run, "running_units", return_value={"heavy-job.scope"}), \
+                patch.object(admission, "open_pool", side_effect=ValueError("bad cap")):
+            unit, error = run.reserve(run.PROFILES["xlarge-run"], 0)
+            self.assertIsNone(unit)
+            self.assertIn("cannot verify pool", error)
+            self.assertIn("38 GiB", error)
+            self.assertEqual(run.UNIT_MIB["heavy-job.scope"] * MIB, 24 * GIB)
+
+
+if __name__ == "__main__":
+    unittest.main()

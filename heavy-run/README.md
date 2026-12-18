@@ -8,17 +8,34 @@ the appropriate systemd scope. Each limit includes the job's children.
 | Direct | No extra limit | Existing agent scope | Small probes and focused tests |
 | `micro-run` | 8 | 256 MiB | Short, in-memory standard library transformations |
 | `small-run` | 4 | 1 GiB | Inline loops, local JSON transformations and single-file edits |
-| `medium-run` | 2 | 4 GiB | Directory scans, multiple reads, SQLite and known bounded scripts |
+| `medium-run` | 4 | 4 GiB | Directory scans, multiple reads, SQLite and known bounded scripts |
 | `large-run` | 3 | 8 GiB | Reviewed jobs with a known working set below 8 GiB |
 | `xlarge-run` | 2 | 16 GiB | Reviewed jobs that need more than 8 GiB and fit in 16 GiB |
-| `2xlarge-run` | 1 | 24 GiB | Unknown inputs, models, full builds and large test suites |
+| `2xlarge-run` | 2 | 24 GiB | Unknown inputs, models, full builds and large test suites |
 
-The names describe local memory profiles. All jobs have zero swap. The sum
-of admitted job limits is capped at **38 GiB per user** across sessions. Each
-job counts at its full limit even while idle. This does not preallocate RAM.
-Other processes and parent limits can still cause memory pressure.
-For example, a 24 GiB job and an 8 GiB job leave 6 GiB for other jobs.
-A 16 GiB job must wait while a 24 GiB job is running.
+The table shows concurrency with the shared pool enabled. Each job keeps its
+own limit and zero swap. The pool measures all jobs and their children through
+`memory.current`. It starts reclaiming memory at **34 GiB** and enforces
+**38 GiB** across sessions. Both a second 24 GiB job and four 4 GiB jobs
+are possible when their actual memory use leaves enough space.
+
+The launcher counts a request at its full limit for the first two seconds,
+subtracting memory already charged to the pool. It charges a pending lock
+in full until the new scope appears. It checks the 34 GiB threshold, keeps
+4 GiB of host MemAvailable free, checks finite ancestor high and max limits
+and pauses starts when the 10-second memory PSI `some` average reaches 5%.
+If several jobs grow together, the kernel may terminate a job in the pool,
+including one that started earlier. Check for partial writes before retrying.
+
+Old scopes remain in place. Their full limits count against 38 GiB until
+they exit. During migration a child slice named `-drain.slice` can share
+the remainder using a verified runtime MemoryMax. The allocator never
+lowers the child limit while populated. When no external jobs remain, new
+scopes go straight into the pool. If the child cannot be verified, only
+jobs fitting by nominal limits are eligible. If a caller would leave a
+constrained slice, or the shared pool is unavailable, the inherited slice
+uses the prior reservation policy with two medium slots and one 2xlarge
+slot. A failed user manager inventory stops the launch.
 
 `light-run` remains an alias for `small-run`, and `heavy-run` for
 `2xlarge-run`. These pairs share the original `light-job` and `heavy-job`
@@ -32,9 +49,18 @@ Use a host with cgroup v2 memory controls, a working systemd user manager,
 3.10 or later at `/usr/bin/python3`. Review the scripts first. From this directory run
 
 ```sh
-/usr/bin/python3 -I install.py
+/usr/bin/python3 -I install.py --pool-parent app.slice
 /usr/bin/python3 -I install.py --check
 ```
+
+For a host with T3's shared agents slice, select `--pool-parent app-t3code-agents.slice`
+on the first install instead. This installs one user unit named
+`app-t3code-agents-heavy_run.slice` under the same aggregate agent limits.
+The installer remembers this choice, reloads the user manager, starts the
+unit and verifies the kernel settings. The wrapper starts it on demand after
+a reboot. An initial installation without the option retains reservation
+mode. Reinstall with the option to enable the pool. Keep the same parent
+across all clients. Drain jobs before changing the parent or downgrading.
 
 The installer copies the same wrapper to six names, two aliases and `auto-run`
 in `~/.local/bin/`. The filename selects the scope or automatic routing. The allocator, guard and
@@ -69,8 +95,11 @@ Other requests get no decision.
 
 The wrapper checks outstanding slot locks and running systemd scopes under
 a short admission lock. It releases the admission lock before the job runs.
-If the profile is full or the shared budget is exhausted, it prints a diagnostic
-and exits with status 75. Wait for capacity. A child program can also return 75, so
+If admission is blocked, it releases the locks and rechecks for up to ten
+seconds. Smaller requests may start during that time. Set
+`HEAVY_RUN_WAIT_SECONDS` to an integer from 0 to 60 to adjust the wait.
+On timeout the wrapper prints the reason and exits with status 75.
+A child program can also return 75, so
 check the diagnostic before retrying. If the sandbox denies user bus access, request
 approval for the wrapped command. Check for partial writes after OOM before
 retrying. Reduce parallelism or batch size where possible. A failed job is
@@ -252,11 +281,20 @@ command if it misses one.
 
 ```sh
 "$HOME/.local/bin/small-run" --profiles
+"$HOME/.local/bin/small-run" --status
 "$HOME/.local/bin/small-run" --stats
 "$HOME/.local/bin/2xlarge-run" --stats --since "30 days ago"
 ```
 
-Every wrapper lists the same profiles with `--profiles`. The `--stats` report
+Every wrapper lists the same profiles with `--profiles`. Use `--status` to
+check the shared slice, current and pending memory, external reservations
+and usage, host and ancestor headroom, PSI and busy units. The output
+identifies fallback mode when necessary and shows pool high and OOM kill
+counters when available. The private user runtime directory holds
+`heavy-run/admissions.jsonl` with the time, profile, admission result,
+wait in milliseconds and slice or refusal reason. It resets at 1 MiB and
+omits command arguments. An admission precedes command execution and
+does not imply a successful launch. The `--stats` report
 keeps the original unit keys and identifies the canonical command in each
 `profile` field. It summarizes all slots by tier from the current user's systemd
 journal. The default window is seven days. The helper requests only unit
@@ -269,7 +307,7 @@ records and window boundaries can affect both counts.
 ## Test or remove
 
 ```sh
-/usr/bin/python3 -m unittest -v test_guard.py test_inline.py test_light.py test_install.py test_wrapper.py test_measured.py test_capture.py test_history.py
+/usr/bin/python3 -m unittest discover -v
 /usr/bin/python3 -I install.py --uninstall
 ```
 

@@ -27,7 +27,7 @@ class InstallerTest(unittest.TestCase):
         (self.package / "heavy-run").write_bytes(b"#!/bin/sh\nexec true\n")
         (self.package / "run_profiles.py").write_bytes(b"#!/usr/bin/python3\n")
         (self.package / "guard.py").write_bytes(b"#!/usr/bin/python3\n")
-        for helper in ("measured_jobs.py", "history.py", "capture.py"):
+        for helper in ("measured_jobs.py", "history.py", "capture.py", "admission.py"):
             (self.package / helper).write_bytes((PACKAGE / helper).read_bytes())
         (self.package / "stats.py").write_bytes((PACKAGE / "stats.py").read_bytes())
         self.extra = self.home / ".claude-work"
@@ -122,6 +122,17 @@ class InstallerTest(unittest.TestCase):
         document = self.document(self.home / ".claude/settings.json")
         matching = [g for g in document["hooks"]["PreToolUse"] if g.get("matcher") == "Bash" and any(h.get("command", "").endswith("guard.py\"") for h in g["hooks"])]
         self.assertEqual(len(matching), 1)
+
+    def test_invalid_pool_parent_and_conflicting_service_abort(self) -> None:
+        for value in ("../escape", "user.slice", "app-a.slice/b.slice", "app-b..slice"):
+            self.assertEqual(self.run_installer("--pool-parent", value, check=False).returncode, 2)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        unit = self.home / ".config/systemd/user/app-heavy_run.slice"
+        unit.parent.mkdir(parents=True)
+        unit.write_text("owned elsewhere")
+        self.assertEqual(self.run_installer("--pool-parent", "app.slice", check=False).returncode, 2)
+        self.assertEqual(unit.read_text(), "owned elsewhere")
+        self.assertFalse((self.home / ".local/bin/medium-run").exists())
 
     def test_invalid_config_aborts_before_any_write(self) -> None:
         (self.extra / "settings.json").parent.mkdir(parents=True)

@@ -33,7 +33,7 @@ class WrapperTest(unittest.TestCase):
         wrapper = (PACKAGE / "heavy-run").read_bytes()
         lib = self.root / ".local/libexec/heavy-run"
         lib.mkdir(parents=True)
-        for helper in ("run_profiles.py", "stats.py", "measured_jobs.py", "history.py", "capture.py"):
+        for helper in ("run_profiles.py", "stats.py", "measured_jobs.py", "history.py", "capture.py", "admission.py"):
             shutil.copyfile(PACKAGE / helper, lib / helper)
         for name in (*PROFILES, *ALIASES, "auto-run"):
             path = self.bin / name
@@ -69,6 +69,7 @@ class WrapperTest(unittest.TestCase):
             "PATH": str(self.bin), "HOME": str(self.root), "WRAPPER_ARGS": str(self.args),
             "WRAPPER_STDIN": str(self.stdin), "WRAPPER_CALLS": str(self.calls),
             "XDG_RUNTIME_DIR": str(self.runtime),
+            "HEAVY_RUN_WAIT_SECONDS": "1",
         }
 
     def tearDown(self) -> None:
@@ -80,6 +81,7 @@ class WrapperTest(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         env = self.env | {
             "STUB_STATUS": str(status), "STUB_STDOUT": stdout, "STUB_STDERR": stderr,
+            "HEAVY_RUN_WAIT_SECONDS": "0",
         } | (extra_env or {})
         return subprocess.run(
             [str(self.bin / name), *args], env=env, text=True,
@@ -314,7 +316,33 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("1G", help_result.stdout)
         missing = self.invoke("heavy-run")
         self.assertEqual(missing.returncode, 2)
-        self.assertIn("최대 1개", missing.stdout)
+        self.assertIn("최대 2개", missing.stdout)
+
+    def test_status_does_not_reserve_and_reports_inherited_fallback(self) -> None:
+        result = self.invoke("small-run", "--status", extra_env={"ACTIVE_UNITS": "heavy-job.scope"})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("fallback=", result.stdout)
+        self.assertIn("nominal=24576 MiB", result.stdout)
+        self.assertFalse(self.called_units())
+        self.assertFalse((self.runtime / "heavy-run/admissions.jsonl").exists())
+
+    def test_private_admission_diagnostics_do_not_store_arguments(self) -> None:
+        self.assertEqual(self.invoke("small-run", "private-argument").returncode, 0)
+        self.assertEqual(self.invoke("heavy-run", "private-argument",
+                                     extra_env={"ACTIVE_UNITS": "heavy-job.scope"}).returncode, 75)
+        log = (self.runtime / "heavy-run/admissions.jsonl").read_text()
+        self.assertNotIn("private", log)
+        accepted, rejected = map(json.loads, log.splitlines())
+        self.assertTrue(accepted["admitted"])
+        self.assertFalse(rejected["admitted"])
+        self.assertGreaterEqual(rejected["wait_ms"], 0)
+        self.assertIn("슬롯", rejected["reason"])
+
+    def test_bad_wait_is_rejected_before_execution(self) -> None:
+        for wait in ("-1", "61", "forever"):
+            result = self.invoke("small-run", "true", extra_env={"HEAVY_RUN_WAIT_SECONDS": wait})
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(self.called_units())
 
     def test_rejects_unknown_invocation_name(self) -> None:
         path = self.bin / "other-run"
