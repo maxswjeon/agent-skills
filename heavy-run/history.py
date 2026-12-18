@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import admission
 from run_profiles import PROFILES as ALL_PROFILES
 
 DAY = 24 * 60 * 60
@@ -88,6 +89,26 @@ def _read_connection() -> sqlite3.Connection | None:
     return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)
 
 
+def activity(since: float, until: float) -> dict:
+    """Count runs by start time without creating a database or returning job keys."""
+    try:
+        connection = _read_connection()
+        if connection is None:
+            return {"state": "missing", "runs": 0, "outcomes": {}}
+        with closing(connection):
+            counts = {}
+            for outcome, count in connection.execute(
+                "SELECT outcome, COUNT(*) FROM runs WHERE started >= ? AND started < ? GROUP BY outcome",
+                (since, until),
+            ):
+                if outcome is not None and outcome not in OUTCOMES:
+                    raise ValueError("unexpected outcome")
+                counts[outcome or "unfinished"] = count
+            return {"state": "available", "runs": sum(counts.values()), "outcomes": counts}
+    except (OSError, ValueError, sqlite3.Error):
+        return {"state": "unavailable", "runs": None, "outcomes": {}}
+
+
 def _observer(pid: int) -> str | None:
     """Ignore live peers only. A reused PID must have the same proc inode and timestamp."""
     try:
@@ -95,6 +116,31 @@ def _observer(pid: int) -> str | None:
         return f"{pid}:{meta.st_ino}:{meta.st_ctime_ns}"
     except OSError:
         return None
+
+
+def _scope_id(scope: Path) -> str:
+    meta = scope.stat()
+    return f"{scope.name}:{meta.st_dev}:{meta.st_ino}:{meta.st_ctime_ns}"
+
+
+def _running(owner: str, runner: str) -> bool:
+    process, _, scope = owner.partition("|")
+    if _observer(int(process.partition(":")[0])) == process:
+        return True
+    # A sandbox can hide the observer's host PID while exposing the shared
+    # cgroup tree. A recycled slot name alone cannot establish liveness.
+    unit = scope.partition(":")[0]
+    if not scope or runner not in PROFILES or unit not in ALL_PROFILES[runner].units:
+        return False
+    try:
+        pool = admission.pool_path(admission.CONFIG.read_text().strip())
+        for parent in (pool, admission.bridge_path(pool)):
+            path = parent / unit
+            if path.is_dir() and _scope_id(path) == scope:
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def _prune(connection: sqlite3.Connection, now: int) -> None:
@@ -106,16 +152,19 @@ def _prune(connection: sqlite3.Connection, now: int) -> None:
     """, (MAX_ROWS,))
 
 
-def begin(key: str, runner: str) -> int:
+def begin(key: str, runner: str, scope: Path | None = None) -> int:
     """Commit a pending record before an eligible command starts."""
     key = _key(key)
     runner = str(_runner(runner))
     now = int(time.time())
+    owner = _observer(os.getpid())
+    if owner and scope and scope.name in ALL_PROFILES[runner].units:
+        owner += "|" + _scope_id(scope)
     with closing(_write_connection()) as connection:
         connection.execute("BEGIN IMMEDIATE")
         cursor = connection.execute(
             "INSERT INTO runs(job_key, runner, started, observer) VALUES (?, ?, ?, ?)",
-            (key, runner, now, _observer(os.getpid())),
+            (key, runner, now, owner),
         )
         _prune(connection, now)
         row = cursor.lastrowid
@@ -161,7 +210,7 @@ def _rows(key: str) -> list[tuple[str, int | None, int | None, str | None]]:
             ORDER BY coalesce(finished, started) DESC, id DESC
         """, (key, cutoff))
         return [(runner, peak, status, outcome) for runner, peak, status, outcome, owner in rows
-                if not owner or _observer(int(owner.partition(":")[0])) != owner]
+                if not owner or not _running(owner, runner)]
     finally:
         connection.close()
 

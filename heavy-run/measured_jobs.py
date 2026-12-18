@@ -31,6 +31,8 @@ def checkout(root: Path, cwd: Path) -> bool:
         return False
     if (cwd / ".git").is_dir():
         return cwd == root
+    if not (cwd / ".git").is_file():
+        return False
     pointer = read_file(cwd / ".git", 4096).decode().rstrip("\n")
     if not pointer.startswith("gitdir: "):
         return False
@@ -106,10 +108,19 @@ def configured_command(policy: dict[str, object], args: list[str], cwd: Path) ->
 
 def family(args: list[str]) -> str | None:
     """Accept foreground builds and test suites with literal arguments."""
-    if (not args or len(args) > 128 or any(not re.fullmatch(r"[\w@./=+:-]{1,512}", a) for a in args)
+    if not args or len(args) > 128:
+        return None
+    discover = (args[0] in {"python", "python3", "/usr/bin/python3", ".venv/bin/python", "./.venv/bin/python"}
+                and args[1:4] == ["-m", "unittest", "discover"])
+    if (
+            any(not re.fullmatch(r"[\w@./=+:-]{1,512}", a)
+                   and not (discover and i > 4 and args[i-1] == "-p" and a in ("test*.py", "test_*.py"))
+                   for i, a in enumerate(args))
             or any(a.split("=")[0] in {"--help", "-h", "--version", "--watch", "--watchAll",
                                        "--manifest-path", "--dir", "-C", "--cwd"} for a in args)):
         return None
+    if discover:
+        return "unittest"
     if args[0] == "pnpm":
         tail = args[1:]
         if tail[:1] in (["--filter"], ["-F"]):
@@ -123,9 +134,13 @@ def family(args: list[str]) -> str | None:
             return "pnpm"
     if args[0] == "cargo" and args[1:2] in (["build"], ["test"]):
         return "cargo"
+    if args[:3] in (["uv", "run", "-m"], ["uv", "run", "--module"]):
+        return "pytest" if args[3:4] == ["pytest"] else None
     python = args[2:] if args[:2] == ["uv", "run"] else args
-    if python[:1] == ["pytest"] or (python[1:3] == ["-m", "pytest"] and python[0] in
-                                     {"python", "python3", ".venv/bin/python", "./.venv/bin/python"}):
+    if python and python[0] in {"pytest", ".venv/bin/pytest", "./.venv/bin/pytest"}:
+        return "pytest"
+    if python[1:3] == ["-m", "pytest"] and python[0] in {
+            "python", "python3", ".venv/bin/python", "./.venv/bin/python"}:
         return "pytest"
     return None
 
@@ -197,33 +212,43 @@ def fingerprint(root: Path, cwd: Path, args: list[str], patterns: list[str]) -> 
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
-def select_job(args: list[str], cwd: str | None) -> Selection | None:
-    """Never use a project-supplied policy or execute a command during lookup."""
+def lookup_job(args: list[str], cwd: str | None) -> tuple[Selection | None, str]:
+    """Return a selection and a fixed diagnostic label without exposing inputs."""
     if not args or not cwd or not os.path.isabs(cwd):
-        return None
-    venv = args[0] in {".venv/bin/python", "./.venv/bin/python"} and args[1:] == ["-m", "pytest"]
-    canonical = ["python", "-m", "pytest"] if venv else args
+        return None, "invalid_request"
+    reason = "policy_unavailable"
     try:
         config = Path.home() / ".config/heavy-run/jobs.json"
         meta = config.lstat()
         if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
-            return None
+            return None, "unsafe_policy"
         policy = json.loads(read_file(config, 256 * 1024))
         if policy["version"] != 1 or not isinstance(policy["projects"], list):
-            return None
+            return None, "invalid_policy"
+        reason = "unverified_checkout"
         directory = Path(cwd)
         if directory.resolve(strict=True) != directory:
-            return None
+            return None, reason
         if command := configured_command(policy, args, directory):
-            return command
-        if not (kind := family(args)):
-            return None
+            return command, "fixed_command"
+        # Recognize the checkout's own venv even when the caller uses its
+        # absolute path. Keep the original argv for execution and fingerprinting.
+        invocation = args
+        if args[0].startswith(str(directory / ".venv/bin") + "/"):
+            invocation = [args[0].removeprefix(str(directory) + "/"), *args[1:]]
+        if not (kind := family(invocation)):
+            return None, "unsupported_command"
+        executable = invocation[2] if invocation[:2] == ["uv", "run"] else invocation[0]
+        if (executable.startswith((".venv/bin/", "./.venv/bin/"))
+                and (not (directory / executable).is_file() or not os.access(directory / executable, os.X_OK))):
+            return None, "missing_executable"
+        canonical = (["python", "-m", "pytest"] if invocation[0] in (".venv/bin/python", "./.venv/bin/python")
+                     and invocation[1:] == ["-m", "pytest"] else args)
         for project in policy["projects"]:
             root = Path(project["root"])
             if not checkout(root, directory):
                 continue
-            if venv and not os.access(directory / ".venv/bin/python", os.X_OK):
-                return None
+            reason = "invalid_inputs"
             baseline = None
             initial = initial_runner(kind, args)
             required = []
@@ -232,7 +257,7 @@ def select_job(args: list[str], cwd: str | None) -> Selection | None:
                     continue
                 runner = job["runner"]
                 if runner not in ("medium-run", "large-run", "xlarge-run"):
-                    return None
+                    return None, "invalid_policy"
                 required = job["requires"]
                 if matches(job, directory):
                     baseline = str(runner)
@@ -243,15 +268,21 @@ def select_job(args: list[str], cwd: str | None) -> Selection | None:
                 break
             learn = project.get("learn", {})
             if kind not in learn:
-                return Selection(baseline) if baseline else None
+                return (Selection(baseline) if baseline else None), "family_disabled"
             key = fingerprint(root, directory, args, learn[kind] + required)
             from history import summary
 
+            reason = "history_unavailable"
             details = summary(key, baseline, initial)
-            return Selection(str(details["runner"]), key, details)
+            return Selection(str(details["runner"]), key, details), "eligible"
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
-        return None
-    return None
+        return None, reason
+    return None, "unregistered_checkout"
+
+
+def select_job(args: list[str], cwd: str | None) -> Selection | None:
+    """Never use a project-supplied policy or execute a command during lookup."""
+    return lookup_job(args, cwd)[0]
 
 
 def measured_runner(args: list[str], cwd: str | None) -> str | None:

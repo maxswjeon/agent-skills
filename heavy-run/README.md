@@ -215,7 +215,13 @@ retry. Use `auto-run` on the first call to avoid a retry.
 
 The optional `learn` object enables recording per checkout family. Use
 `pnpm` for build and test scripts, `cargo` for Cargo build and test, and
-`pytest` for pytest, including `python -m pytest` and `uv run pytest`.
+`pytest` for pytest, including `python -m pytest`, `uv run pytest`,
+`uv run -m pytest` and the checkout's executable `.venv/bin/pytest` or
+`.venv/bin/python -m pytest`. Both relative and absolute venv paths work.
+Enable `unittest` separately for Python's `-m unittest discover`. Single
+test names stay direct. Quote a discovery pattern like `-p 'test_*.py'`
+or `-p 'test*.py'` so the shell passes the literal pattern. For example,
+a standard-library suite can use `"learn": {"unittest": ["suite/test_main.py"]}`.
 Use an empty `jobs` array to start without any manually measured baselines.
 Each family lists its manifests and lockfiles relative to the root. For
 Cargo include `Cargo.toml`, `Cargo.lock` and any member manifests. For
@@ -258,12 +264,27 @@ cache state and untracked inputs may still change actual memory use.
 * `--explain` reports the recommendation, its reason, the initial profile,
   sample counts, highest successful peak in bytes and last outcome. The
   `successes_since_pressure` count tracks progress toward downsizing even
-  when an ordinary failure interrupts `consecutive_successes`. No job runs.
-  `--stats` remains a separate systemd journal summary.
+  when an ordinary failure interrupts `consecutive_successes`. When learning is
+  off, `reason` distinguishes an unsupported command, unregistered checkout,
+  disabled family, fixed service, missing executable, invalid inputs and
+  policy or history errors. No job runs.
+* `auto-run --history` reports the last 30 days of recorded outcomes across
+  jobs. A missing database is normal before the first eligible launch.
+  Unfinished rows include active observers. An unavailable database reports
+  an error instead of zero samples. Write failures emit a warning without
+  changing the child exit status. `--stats` remains a separate systemd
+  journal summary covering all profiles.
+* In each session audit window, `admissions.learning_admitted` and
+  `admissions.learning_denied` group launcher decisions by eligibility.
+  Earlier events are marked `unknown`. Compare admitted `eligible` jobs with
+  `learning.runs` by start time. Admission precedes systemd startup and the
+  observer's first write, so these counts can differ across a time boundary.
 
 The private SQLite file `~/.local/state/heavy-run/usage.sqlite3` stores
 only a digest, profile, timestamps, peak, exit status and outcome. Pending
-rows include the observer's process identity. No command text, paths,
+rows include the observer's process and scope identity. When a sandbox
+hides host PIDs, the same shared scope can still identify a running peer.
+Reusing a slot name does not count as the same scope. No command text, paths,
 environment values or output are stored in this database. New runs prune
 records older than 30 days and keep at most 10,000 rows. Remove `learn`
 from a project to disable its recording and use its manual profiles only.

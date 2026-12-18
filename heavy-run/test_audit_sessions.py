@@ -12,9 +12,9 @@ import audit_sessions as audit
 class AuditTest(unittest.TestCase):
     def test_admission_times_and_reason_precedence(self) -> None:
         rows: list[dict] = [
-            {"admitted": True, "wait_ms": 1200},
+            {"admitted": True, "wait_ms": 1200, "learning": "eligible"},
             {"admitted": True, "wait_ms": 152, "sleep_ms": 100, "retries": 1, "first_block": "admission lock busy"},
-            {"admitted": False, "wait_ms": 10006, "reason": "슬롯 4개가 모두 사용 중입니다.",
+            {"admitted": False, "wait_ms": 10006, "reason": "슬롯 4개가 모두 사용 중입니다.", "learning": "eligible",
              "retries": 11, "sleep_ms": 9700, "first_block": "host or ancestor headroom"},
         ]
         report = audit.waits(rows)
@@ -22,6 +22,8 @@ class AuditTest(unittest.TestCase):
         self.assertEqual((report["exact_n"], report["admitted_after_retry"], report["retried"]), (2, 1, 2))
         self.assertEqual(report["reasons"], {"slots": 1})
         self.assertEqual(report["first_blocks"], {"lock": 1, "headroom": 1})
+        self.assertEqual(report["learning_admitted"], {"eligible": 1, "unknown": 1})
+        self.assertEqual(report["learning_denied"], {"eligible": 1})
         self.assertEqual((report["p50_ms"], report["p95_ms"], report["sleep_ms"]), (1200, 10006, 9800))
         self.assertIsNone(audit.waits([])["p95_ms"])
 
@@ -73,7 +75,8 @@ class AuditTest(unittest.TestCase):
             event = {"event": {"payload": {"method": "hook/completed",
                                            "params": {"run": {"id": "abc", "text": hook}}}}}
             provider.write_text((f"[{t}]: " + json.dumps(event) + "\n") * 2)
-            with patch.multiple(audit, HOME=home, T3=home, AUDIT=home/"audit"):
+            with patch.multiple(audit, HOME=home, T3=home, AUDIT=home/"audit"), \
+                    patch.object(audit.history, "_path", return_value=home / "usage.sqlite3"):
                 query.t3()
                 query.transcripts()
                 query.hooks()
@@ -82,6 +85,7 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("secret", json.dumps(result))
             self.assertNotIn("invalid_claude", result["coverage"])
             left, right = result["windows"]
+            self.assertEqual(right["learning"]["state"], "missing")
             self.assertEqual(left["commands"]["union"]["outcomes"], 0)
             self.assertEqual(right["commands"]["union"]["breakdown"], {"legacy": 1, "hook": 1})
             self.assertEqual(right["commands"]["codex"]["denied"], 1)

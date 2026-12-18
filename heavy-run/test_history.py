@@ -47,6 +47,20 @@ class HistoryTest(unittest.TestCase):
         })
         self.assertFalse(path.exists())
 
+    def test_activity_distinguishes_absent_unreadable_and_empty_windows(self) -> None:
+        now = int(self.now.return_value)
+        self.assertEqual(history.activity(now, now + 1), {"state": "missing", "runs": 0, "outcomes": {}})
+        self.assertFalse(history._path().exists())
+        self.complete(GIB)
+        self.complete(GIB, "failed", 1, OTHER)
+        history.begin(OTHER, "medium-run")
+        self.assertEqual(history.activity(now - 1, now)["runs"], 0)
+        self.assertEqual(history.activity(now, now + 1), {
+            "state": "available", "runs": 3, "outcomes": {"ok": 1, "failed": 1, "unfinished": 1},
+        })
+        history._path().chmod(0o644)
+        self.assertEqual(history.activity(now, now + 1), {"state": "unavailable", "runs": None, "outcomes": {}})
+
     def test_three_successes_unlock_profile_with_headroom(self) -> None:
         for count, peak in enumerate((2 * GIB, 2 * GIB, 3 * GIB), 1):
             self.complete(peak)
@@ -119,6 +133,22 @@ class HistoryTest(unittest.TestCase):
             self.assertEqual(history.summary(KEY, None)["reason"], "observer_lost")
         history.finish(row, 4 * GIB, 0, "ok")
         self.assertEqual(history.recommend(KEY, None), "large-run")
+
+    def test_hidden_host_pid_uses_scope_identity_and_rejects_reused_slot(self) -> None:
+        config = self.home / "pool-name"
+        config.write_text("app-heavy_run.slice")
+        with patch.multiple(history.admission, CONFIG=config, CGROUP=self.home):
+            pool = history.admission.pool_path("app-heavy_run.slice")
+            scope = pool / "large-job.scope"
+            scope.mkdir(parents=True)
+            row = history.begin(KEY, "large-run", scope)
+            with patch("history._observer", return_value=None):
+                self.assertEqual(history.summary(KEY, None)["samples"], 0)
+                scope.rename(pool / "old")
+                scope.mkdir()
+                self.assertEqual(history.summary(KEY, None)["reason"], "observer_lost")
+            history.finish(row, GIB, 0, "ok")
+            self.assertEqual(history.summary(KEY, None)["successes"], 1)
 
     def test_retention_and_bounded_rows(self) -> None:
         self.complete(20 * GIB)

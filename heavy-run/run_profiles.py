@@ -149,11 +149,12 @@ def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
 
 
 def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
-           retries: int, slept: float, first_block: str | None) -> None:
+           retries: int, slept: float, first_block: str | None, learning: str) -> None:
     """Bounded local diagnostics. Never record arguments, paths or child output."""
     event = {"time": int(time.time()), "profile": profile.base, "admitted": bool(unit),
              "wait_ms": round(elapsed * 1000), "reason": detail.split(" (", 1)[0],
-             "retries": retries, "sleep_ms": round(slept * 1000), "first_block": first_block}
+             "retries": retries, "sleep_ms": round(slept * 1000), "first_block": first_block,
+             "learning": learning}
     path = runtime_dir() / "admissions.jsonl"
     try:
         with path.open("a") as stream:
@@ -165,7 +166,8 @@ def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
         pass  # A busy log or full runtime directory cannot change admission.
 
 
-def reserve(profile: Profile, wait: float, status: bool = False) -> tuple[str | None, str]:
+def reserve(profile: Profile, wait: float, status: bool = False,
+            learning: str = "unknown") -> tuple[str | None, str]:
     start = time.monotonic()
     deadline = start + wait
     delay = 0.1
@@ -177,7 +179,7 @@ def reserve(profile: Profile, wait: float, status: bool = False) -> tuple[str | 
         remaining = deadline - time.monotonic()
         if unit or remaining <= 0:
             if not status:
-                record(profile, unit, detail, time.monotonic() - start, retries, slept, first_block)
+                record(profile, unit, detail, time.monotonic() - start, retries, slept, first_block, learning)
             return unit, detail
         # Neither the admission lock nor a job slot is held during a wait.
         if not retries:
@@ -192,18 +194,27 @@ def reserve(profile: Profile, wait: float, status: bool = False) -> tuple[str | 
 def main(program: str, args: list[str]) -> int:
     name = ALIASES.get(program, program)
     auto = name == "auto-run"
+    if auto and args == ["--history"]:
+        from history import RETENTION, activity
+
+        now = time.time()
+        report = activity(now - RETENTION, now + 1)
+        print(json.dumps(report, indent=2))
+        return int(report["state"] == "unavailable")
     query = args[0] if auto and args and args[0] in ("--resolve", "--explain") else None
     if query:
         args = args[1:]
     if auto and (not args or args[0] == "--help"):
         print("auto-run [--resolve | --explain] COMMAND [ARG ...]")
+        print("auto-run --history  Show learning outcomes for the last 30 days.")
         print("Preview the selected profile with --resolve or its memory history with --explain.")
         return 0 if args else 2
     job = None
+    learning = "below_learning_tier"
     if auto or (name in PROFILES and PROFILES[name].mib >= 4096):
-        from measured_jobs import select_job
+        from measured_jobs import lookup_job
 
-        job = select_job(args, os.getcwd())
+        job, learning = lookup_job(args, os.getcwd())
     if auto:
         name = job.runner if job else "2xlarge-run"
     elif job and job.replace_wrapper == name:
@@ -213,7 +224,7 @@ def main(program: str, args: list[str]) -> int:
         print(name)
         return 0
     if query == "--explain":
-        details = job.details if job and job.details else {"runner": name}
+        details = job.details if job and job.details else {"runner": name, "reason": learning}
         print(json.dumps({"learning": bool(job and job.key), **details}, indent=2))
         return 0
     if name not in PROFILES:
@@ -242,7 +253,7 @@ def main(program: str, args: list[str]) -> int:
         wait = int(os.getenv("HEAVY_RUN_WAIT_SECONDS", "10"))
         if not 0 <= wait <= 60:
             raise ValueError("HEAVY_RUN_WAIT_SECONDS must be between 0 and 60")
-        unit, detail = reserve(profile, wait, args == ["--status"])
+        unit, detail = reserve(profile, wait, args == ["--status"], learning)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{program}: 슬롯 상태를 확인하지 못했습니다. {error}", file=sys.stderr)
         return 1
@@ -252,6 +263,8 @@ def main(program: str, args: list[str]) -> int:
     if unit == "status":
         print(detail)
         return 0
+    if learning == "history_unavailable":
+        print(f"{program}: memory history unavailable, learning skipped", file=sys.stderr)
     if job and job.key:
         # Only admitted jobs get a pending row. The observer must live in the
         # scope so memory.peak remains readable even for very short commands.

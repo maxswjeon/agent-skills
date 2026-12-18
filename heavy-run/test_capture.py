@@ -1,6 +1,7 @@
 """Tests for the in-scope memory capture without touching live history."""
 from __future__ import annotations
 
+import io
 import os
 import signal
 import tempfile
@@ -16,7 +17,8 @@ class FakeHistory:
         self.fail = fail
         self.calls: list[tuple] = []
 
-    def begin(self, key: str, runner: str) -> int:
+    def begin(self, key: str, runner: str, scope: Path) -> int:
+        assert scope.name == "medium-job.scope"
         self.calls.append(("begin", key, runner))
         if self.fail == "begin":
             raise OSError("private state unavailable")
@@ -111,7 +113,9 @@ class CaptureTest(unittest.TestCase):
             with self.subTest(failure=failure):
                 child = FakeChild(9, lambda: self.write(
                     peak=99, maximum=0, oom=0, oom_kill=0, procs=[os.getpid()]))
-                self.assertEqual(self.execute(child, FakeHistory(failure))[0], (9, None))
+                with patch("sys.stderr", new_callable=io.StringIO) as errors:
+                    self.assertEqual(self.execute(child, FakeHistory(failure))[0], (9, None))
+                self.assertEqual(errors.getvalue(), f"capture: history {failure} failed (OSError)\n")
 
     def test_missing_metrics_marks_incomplete(self) -> None:
         def remove_peak() -> None:

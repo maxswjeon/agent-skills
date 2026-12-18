@@ -168,10 +168,18 @@ class WrapperTest(unittest.TestCase):
 
         self.env.update(ACTIVE_UNITS="heavy-job.scope|large-job.scope",
                         PYTEST_ADDOPTS="", PYTEST_XDIST_AUTO_NUM_WORKERS="")
+        self.assertEqual(json.loads(launch("--history").stdout)["state"], "missing")
+        for args, reason in ((["bash", "-c", "pytest"], "unsupported_command"),
+                             (["python", "-m", "unittest", "discover"], "family_disabled")):
+            self.assertEqual(json.loads(launch("--explain", *args).stdout), {
+                "runner": "2xlarge-run", "learning": False, "reason": reason,
+            })
+        self.assertFalse((self.root / ".local/state/heavy-run/usage.sqlite3").exists())
         report = json.loads(launch("--explain", "pytest").stdout)
         self.assertEqual((report["initial"], report["runner"]), ("medium-run", "medium-run"))
         self.assertEqual(report["reason"], "initial")
         self.assertEqual(launch("pytest").returncode, 0)
+        self.assertTrue(any(arg.endswith("/capture.py") for arg in self.arguments()))
         self.assertIn("MemoryMax=4G", self.arguments())
         self.assertIn("MemorySwapMax=0", self.arguments())
         self.assertEqual(launch("pytest", "-n", "auto").returncode, 75)
@@ -180,6 +188,11 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(launch("pytest", "-n", "auto").returncode, 0)
         self.assertEqual(self.called_units(), ["medium-job.scope", "large-job.scope"])
         self.assertIn("MemoryMax=8G", self.arguments())
+        events = (self.runtime / "heavy-run/admissions.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(e)["learning"] for e in events],
+                         ["eligible", "eligible", "unsupported_command", "eligible"])
+        (self.root / "manifest").unlink()
+        self.assertEqual(json.loads(launch("--explain", "pytest").stdout)["reason"], "invalid_inputs")
 
     def test_selects_independent_units_and_limits(self) -> None:
         for name, unit, limit in (

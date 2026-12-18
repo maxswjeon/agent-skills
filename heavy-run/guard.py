@@ -501,7 +501,8 @@ def python_job(args: list[str], command: Command, cwd: str | None = None) -> Sco
         if opt.startswith("-m"):
             module = opt[2:] or (args.pop(0) if args else "")
             if module in ("pytest", "unittest"):
-                if module == "unittest" and any(a.startswith(("tests.", "test_")) for a in args):
+                if (module == "unittest" and args[:1] != ["discover"]
+                        and any(a.startswith(("tests.", "test_")) for a in args)):
                     return Scope.DIRECT
                 return Scope.HEAVY if full_tests(args) else Scope.DIRECT
             if module == "json.tool" and args and not args[0].startswith("-"):
@@ -654,8 +655,8 @@ def default_scope(source: str, depth: int, cwd: str | None) -> Scope:
 SIMPLE_JOB = re.compile(
     r"""[ \t]*(?P<cd>cd[ \t]+(?:--[ \t]+)?(?P<dir>/[\w./@+-]+)[ \t]*&&[ \t]*)?"""
     r"""(?:(?P<wrapper>(?:"\$HOME/\.local/bin/[\w-]+-run"|[\w./~-]+-run))[ \t]+)?"""
-    r"""(?P<job>(?:pnpm|(?:[\w./@+-]+/)?(?:python|pypy)(?:\d+(?:\.\d+)?t?)?|cargo|pytest|uv)"""
-    r"""(?:[ \t]+(?:[\w@./=+:-]+|'[\w@./=+:-]+'|"[\w@./=+:-]+"))*)[ \t]*"""
+    r"""(?P<job>(?:pnpm|(?:[\w./@+-]+/)?(?:(?:python|pypy)(?:\d+(?:\.\d+)?t?)?|pytest)|cargo|uv)"""
+    r"""(?:[ \t]+(?:[\w@./=+:-]+|'[\w@./=+:-]+'|"[\w@./=+:-]+"|'test_?\*\.py'|"test_?\*\.py"))*)[ \t]*"""
 )
 AUTO = '"$HOME/.local/bin/auto-run"'
 

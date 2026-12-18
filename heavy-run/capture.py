@@ -46,10 +46,11 @@ def events(path: Path) -> dict[str, int]:
     return result
 
 
-def safe_begin(module: ModuleType, key: str, runner: str) -> int | None:
+def safe_begin(module: ModuleType, key: str, runner: str, scope: Path) -> int | None:
     try:
-        return module.begin(key, runner)
-    except (OSError, sqlite3.Error, ValueError):
+        return module.begin(key, runner, scope)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"capture: history begin failed ({type(error).__name__})", file=sys.stderr)
         return None
 
 
@@ -60,8 +61,8 @@ def safe_finish(
         return
     try:
         module.finish(row, peak, status, outcome)
-    except (OSError, sqlite3.Error, ValueError):
-        pass
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"capture: history finish failed ({type(error).__name__})", file=sys.stderr)
 
 
 def outcome(
@@ -94,7 +95,7 @@ def run(key: str, runner: str, unit: str, argv: list[str]) -> tuple[int, int | N
         pass
 
     module = history_module()
-    row = safe_begin(module, key, runner)
+    row = safe_begin(module, key, runner, path)
     try:
         child = subprocess.Popen(argv)
     except FileNotFoundError:

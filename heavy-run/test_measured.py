@@ -133,6 +133,43 @@ class MeasuredTest(unittest.TestCase):
         self.assertEqual(self.hook("pytest tests/test_sample.py", CODEX), {})
         self.assertIsNone(select_job(["pnpm", "build"], str(self.home)))
 
+    def test_opt_in_unittest_discovery_with_quoted_pattern(self) -> None:
+        self.enable_learning()
+        cmd = "/usr/bin/python3 -m unittest discover -s suite -p 'test_*.py'"
+        self.assertIsNone(select_job(cmd.replace("'", "").split(), str(self.root)))
+        policy = json.loads(self.config.read_bytes())
+        policy["projects"][0]["learn"]["unittest"] = ["manifest"]
+        self.config.write_text(json.dumps(policy))
+        self.assertIsNotNone(self.key(cmd.replace("'", "")))
+        for client in (CODEX, CLAUDE):
+            self.assertEqual(self.hook(cmd, client)["updatedInput"]["command"], f"{guard.AUTO} {cmd}")
+        self.assertEqual(self.scope(cmd), guard.Scope.LARGE)
+        self.assertEqual(self.scope(cmd + " | tail"), guard.Scope.HEAVY)
+        self.assertEqual(self.scope(cmd.replace("'", "")), guard.Scope.HEAVY)
+        for source in ("python3 -m unittest tests.test_one", "python3 -m other discover",
+                       "other/python -m unittest discover", "python3 -m unittest discover -s *"):
+            self.assertIsNone(select_job(source.split(), str(self.root)))
+        self.assertEqual(self.hook("python3 -m unittest tests.test_one", CODEX), {})
+        self.assertEqual(self.hook(cmd.replace("test_*.py", "test_one.py"), CODEX), {})
+        self.assertEqual(self.hook(cmd + " -k test_one", CLAUDE), {})
+
+    def test_checkout_pytest_entry_points_preserve_argv_and_separate_keys(self) -> None:
+        self.enable_learning()
+        venv = self.root / ".venv/bin"
+        venv.mkdir(parents=True)
+        self.assertIsNone(select_job([".venv/bin/pytest"], str(self.root)))
+        for exe in ("python", "pytest"):
+            (venv / exe).symlink_to(sys.executable)
+        commands = [".venv/bin/pytest -q", "./.venv/bin/pytest", f"{venv}/pytest",
+                    f"{venv}/python -m pytest -q", "uv run -m pytest", "uv run --module pytest"]
+        for cmd in commands:
+            self.assertEqual(self.hook(cmd, CODEX)["updatedInput"]["command"], f"{guard.AUTO} {cmd}")
+        self.assertEqual(len({self.key(cmd) for cmd in commands}), len(commands))
+        for cmd in ("other/pytest", "/tmp/.venv/bin/pytest", "uv run -m train",
+                    ".venv/bin/pytest --help", "uv run -m pytest --watch"):
+            self.assertIsNone(select_job(cmd.split(), str(self.root)))
+        self.assertEqual(self.hook(".venv/bin/pytest tests/test_a.py", CLAUDE), {})
+
     def test_owner_configured_python_service_uses_small_profile(self) -> None:
         service = self.root / ".omc/research/review"
         service.mkdir(parents=True)

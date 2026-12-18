@@ -17,6 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admission
+import history
 from run_profiles import PROFILES, runtime_dir
 
 HOME = Path.home()
@@ -300,7 +301,8 @@ class Audit:
 
     def report(self) -> dict:
         return {"coverage": self.coverage, "pool_now_mib": pool_snapshot(),
-                "windows": [dict(since=iso(self.times[i]), until=iso(self.times[i+1]), **window.report())
+                "windows": [dict(since=iso(self.times[i]), until=iso(self.times[i+1]),
+                                 learning=history.activity(self.times[i], self.times[i+1]), **window.report())
                             for i, window in enumerate(self.windows)]}
 
 
@@ -311,6 +313,8 @@ def waits(events: list[dict]) -> dict:
     denied = [e for e in events if not e["admitted"]]
     return {
         "n": len(events), "denied": len(denied), "reasons": Counter(reason(e["reason"]) for e in denied),
+        "learning_admitted": Counter(e.get("learning", "unknown") for e in events if e["admitted"]),
+        "learning_denied": Counter(e.get("learning", "unknown") for e in denied),
         "elapsed_ms": sum(elapsed), "p50_ms": elapsed[(len(elapsed)-1)//2] if elapsed else None,
         "p95_ms": elapsed[(len(elapsed)*95-1)//100] if elapsed else None,
         "max_ms": max(elapsed, default=None), "ge_1s": len(slow),
