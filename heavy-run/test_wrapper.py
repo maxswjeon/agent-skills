@@ -124,6 +124,35 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(self.called_units(), ["large-job.scope", "heavy-job.scope"])
         self.assertIn("MemoryMax=24G", self.arguments())
 
+    def test_reviewed_server_replaces_previous_wrapper_only_when_opted_in(self) -> None:
+        config = self.root / ".config/heavy-run/jobs.json"
+        config.parent.mkdir(parents=True)
+        script = self.root / "server.py"
+        script.write_bytes(b"pinned")
+        python = self.root / "python"
+        python.touch(mode=0o700)
+        command = [str(python), "-Bu", script.name]
+        entry = {"cwd": str(self.root), "executable": str(python), "argv": command[1:],
+                 "sha256": {script.name: hashlib.sha256(script.read_bytes()).hexdigest()},
+                 "runner": "small-run", "requires": []}
+
+        def launch(wrapper: str) -> str:
+            config.write_text(json.dumps({"version": 1, "projects": [], "commands": [entry]}))
+            config.chmod(0o600)
+            subprocess.run([self.bin / wrapper, *command], cwd=self.root, env=self.env, check=True)
+            self.assertEqual(self.arguments()[-len(command):], command)
+            self.assertIn("MemorySwapMax=0", self.arguments())
+            return self.called_units()[-1]
+
+        self.assertEqual(launch("medium-run"), "medium-job.scope")
+        self.assertEqual(launch("auto-run"), "light-job.scope")
+        entry["replace_wrapper"] = "medium-run"
+        self.assertEqual(launch("medium-run"), "light-job.scope")
+        self.assertEqual(launch("large-run"), "large-job.scope")
+        script.write_bytes(b"changed")
+        self.assertEqual(launch("medium-run"), "medium-job.scope")
+        self.assertEqual(launch("auto-run"), "heavy-job.scope")
+
     def test_new_job_can_start_alongside_heavy_without_bypassing_budget(self) -> None:
         config = self.root / ".config/heavy-run/jobs.json"
         config.parent.mkdir(parents=True)
@@ -334,6 +363,7 @@ class WrapperTest(unittest.TestCase):
         self.assertNotIn("private", log)
         accepted, rejected = map(json.loads, log.splitlines())
         self.assertTrue(accepted["admitted"])
+        self.assertEqual((accepted["retries"], accepted["sleep_ms"], accepted["first_block"]), (0, 0, None))
         self.assertFalse(rejected["admitted"])
         self.assertGreaterEqual(rejected["wait_ms"], 0)
         self.assertIn("슬롯", rejected["reason"])

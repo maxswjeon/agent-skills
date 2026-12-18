@@ -133,6 +133,88 @@ class MeasuredTest(unittest.TestCase):
         self.assertEqual(self.hook("pytest tests/test_sample.py", CODEX), {})
         self.assertIsNone(select_job(["pnpm", "build"], str(self.home)))
 
+    def test_owner_configured_python_service_uses_small_profile(self) -> None:
+        service = self.root / ".omc/research/review"
+        service.mkdir(parents=True)
+        script = service / "review_app.py"
+        script.write_bytes(b"print('review')\n")
+        executable = self.root / ".venv/bin/python"
+        executable.parent.mkdir(parents=True)
+        executable.symlink_to(sys.executable)
+        relative = "../../../.venv/bin/python"
+        command = f"{relative} -Bu review_app.py"
+        policy = json.loads(self.config.read_bytes())
+        rule = {
+            "cwd": str(service),
+            "executable": str(executable),
+            "argv": ["-Bu", "review_app.py"],
+            "runner": "small-run",
+            "sha256": {"review_app.py": hashlib.sha256(script.read_bytes()).hexdigest()},
+            "requires": [],
+        }
+        policy["commands"] = [rule, {**rule, "argv": ["review_app.py"]}]
+        self.config.write_text(json.dumps(policy))
+
+        plain = f"{relative} review_app.py"
+        for job in (command, command.replace(relative, str(executable)), plain):
+            choice = select_job(job.split(), str(service))
+            assert choice is not None
+            self.assertEqual(choice.runner, "small-run")
+            for client in (CODEX, CLAUDE):
+                result = self.hook(job, client, workdir=str(service))
+                self.assertEqual(result["updatedInput"]["command"], f"{guard.AUTO} {job}")
+        prefix = f"cd {service} && "
+        result = self.hook(prefix + command, CLAUDE, workdir=str(self.home))
+        self.assertEqual(result["updatedInput"]["command"], f"{prefix}{guard.AUTO} {command}")
+        self.assertEqual(self.hook("small-run " + command, CODEX, workdir=str(service)), {})
+        nohup = f"nohup {guard.AUTO} {command} >review.log 2>&1 &"
+        self.assertEqual(guard.required_scope(nohup, cwd=str(service)), guard.Scope.DIRECT)
+        previous = nohup.replace("auto-run", "medium-run")
+        self.assertEqual(guard.required_scope(previous, cwd=str(service)), guard.Scope.DIRECT)
+
+        for wrong, directory in (
+            (command.replace("-Bu", "-B"), service),
+            ("python -Bu review_app.py", service),
+            (command, self.root),
+        ):
+            result = self.hook(wrong, CODEX, workdir=str(directory))
+            self.assertNotIn("updatedInput", result)
+            self.assertIn("/2xlarge-run", result["permissionDecisionReason"])
+        script.write_bytes(b"print('changed')\n")
+        result = self.hook(command, CODEX, workdir=str(service))
+        self.assertNotIn("updatedInput", result)
+        self.assertIn("/2xlarge-run", result["permissionDecisionReason"])
+
+    def test_bad_configured_services_do_not_disable_other_learning(self) -> None:
+        policy = json.loads(self.config.read_bytes())
+        policy["commands"] = [
+            {"cwd": str(self.home / "missing"), "executable": "/missing/python",
+             "argv": ["service.py"], "runner": "small-run", "sha256": {"service.py": "0"},
+             "requires": []},
+            {"cwd": "../relative", "argv": "bad"},
+            None,
+        ]
+        self.config.write_text(json.dumps(policy))
+        self.assertEqual(measured_runner(BUILD.split(), str(self.root)), "medium-run")
+
+        service = self.root / "service"
+        service.mkdir()
+        script = service / "service.py"
+        script.write_text("pass\n")
+        executable = self.root / ".venv/bin/python"
+        executable.parent.mkdir(parents=True)
+        executable.symlink_to(sys.executable)
+        alias = self.root / "alternate-python"
+        alias.symlink_to(sys.executable)
+        policy["commands"] = [{
+            "cwd": str(service), "executable": str(executable),
+            "argv": ["service.py"], "runner": "small-run",
+            "sha256": {"service.py": hashlib.sha256(script.read_bytes()).hexdigest()}, "requires": [],
+        }]
+        self.config.write_text(json.dumps(policy))
+        self.assertIsNone(select_job([str(alias), "service.py"], str(service)))
+        self.assertEqual(measured_runner([str(executable), "service.py"], str(service)), "small-run")
+
     def scope(self, cmd: str, root: Path | None = None) -> guard.Scope:
         return guard.required_scope(cmd, cwd=str(root or self.root))
 

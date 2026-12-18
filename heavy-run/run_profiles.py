@@ -148,10 +148,12 @@ def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
         return chosen, boundary
 
 
-def record(profile: Profile, unit: str | None, detail: str, elapsed: float) -> None:
+def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
+           retries: int, slept: float, first_block: str | None) -> None:
     """Bounded local diagnostics. Never record arguments, paths or child output."""
     event = {"time": int(time.time()), "profile": profile.base, "admitted": bool(unit),
-             "wait_ms": round(elapsed * 1000), "reason": detail.split(" (", 1)[0]}
+             "wait_ms": round(elapsed * 1000), "reason": detail.split(" (", 1)[0],
+             "retries": retries, "sleep_ms": round(slept * 1000), "first_block": first_block}
     path = runtime_dir() / "admissions.jsonl"
     try:
         with path.open("a") as stream:
@@ -167,15 +169,23 @@ def reserve(profile: Profile, wait: float, status: bool = False) -> tuple[str | 
     start = time.monotonic()
     deadline = start + wait
     delay = 0.1
+    retries = 0
+    slept = 0.0
+    first_block = None
     while True:
         unit, detail = attempt(profile, status)
         remaining = deadline - time.monotonic()
         if unit or remaining <= 0:
             if not status:
-                record(profile, unit, detail, time.monotonic() - start)
+                record(profile, unit, detail, time.monotonic() - start, retries, slept, first_block)
             return unit, detail
         # Neither the admission lock nor a job slot is held during a wait.
+        if not retries:
+            first_block = detail.split(" (", 1)[0]
+        retries += 1
+        before = time.monotonic()
         time.sleep(min(delay, remaining))
+        slept += time.monotonic() - before
         delay = min(1.0, delay * 2)
 
 
@@ -196,6 +206,9 @@ def main(program: str, args: list[str]) -> int:
         job = select_job(args, os.getcwd())
     if auto:
         name = job.runner if job else "2xlarge-run"
+    elif job and job.replace_wrapper == name:
+        # Only an explicitly migrated, exact service command can change slots.
+        name = job.runner
     if query == "--resolve":
         print(name)
         return 0

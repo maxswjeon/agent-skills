@@ -119,6 +119,33 @@ syntax and command names. It cannot estimate real memory use, expand aliases,
 inspect arbitrary scripts or cover every shell construct. Commands outside the
 agents' Bash tool are outside its scope.
 
+## Registered Python services
+
+For a reviewed service with a stable working set, add a `commands` array
+beside `projects` in the private `~/.config/heavy-run/jobs.json`. A service
+uses a fixed profile and does not train the build and test history.
+
+```json
+{
+  "cwd": "/home/user/project/review",
+  "executable": "/home/user/project/.venv/bin/python",
+  "argv": ["-Bu", "server.py"],
+  "runner": "small-run",
+  "replace_wrapper": "medium-run",
+  "sha256": {"server.py": "<sha256 of the reviewed file>"},
+  "requires": []
+}
+```
+
+Use the canonical directory and interpreter path, including the virtual
+environment name. Each set of interpreter flags needs its own rule.
+The script must be the last argument and its hash must match. A different
+script, path or argument list returns to the usual `auto-run` policy.
+Use an explicit path to Python. Both hooks can rewrite a simple foreground
+launch. For background jobs write `nohup auto-run ../.venv/bin/python -Bu server.py >server.log 2>&1 &`.
+The optional `replace_wrapper` field migrates an existing `medium-run` launch
+only on an exact match. Other explicit wrappers retain their normal limits.
+
 ## Automatic profiles for measured builds and tests
 
 Use `auto-run` from a checkout root. It looks up the actual directory and
@@ -298,7 +325,9 @@ and usage, host and ancestor headroom, PSI and busy units. The output
 identifies fallback mode when necessary and shows pool high and OOM kill
 counters when available. The private user runtime directory holds
 `heavy-run/admissions.jsonl` with the time, profile, admission result,
-wait in milliseconds and slice or refusal reason. It resets at 1 MiB and
+total admission time (`wait_ms`), retry count, time spent sleeping between
+checks (`sleep_ms`), first blocking reason and slice or refusal reason.
+Older entries have only total admission time. The log resets at 1 MiB and
 omits command arguments. An admission precedes command execution and
 does not imply a successful launch. The `--stats` report
 keeps the original unit keys and identifies the canonical command in each
@@ -309,6 +338,27 @@ counts and bytes, and writes no log files. Some invocations have no peak
 record, especially short ones. A null peak means no samples. The OOM count
 includes only explicit `oom-kill` results in available records. Missing
 records and window boundaries can affect both counts.
+
+## Local session audit
+
+From the repository root, use timezone-aware ISO 8601 boundaries.
+
+```sh
+"$HOME/.local/bin/medium-run" /usr/bin/python3 -I heavy-run/audit_sessions.py \
+  --since 2026-12-18T15:00:00Z --split 2026-12-18T18:00:00Z --until 2026-12-18T21:00:00Z
+```
+
+The read-only report groups completed shell outcomes by end time in
+half-open intervals. It reads the T3 projection, Claude and Codex JSONL
+sessions, and available copies under `/mnt/audit/claude`. Native tool IDs
+deduplicate mirrors, with T3 taking precedence. Records without matching
+IDs can appear separately. Provider hook blocks and launcher decisions
+measure different stages. Keep them separate from command failures.
+The one-second threshold includes inspection time. Use `exact_n` for the
+coverage of retry and sleep metrics. Check the runtime log's first
+timestamp, source coverage and error counters before comparing windows.
+The current pool snapshot is sampled at report time. Session contents
+remain local. The report prints aggregates and never executes logged commands.
 
 ## Test or remove
 

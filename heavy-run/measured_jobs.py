@@ -62,6 +62,46 @@ class Selection:
     runner: str
     key: str | None = None
     details: dict[str, int | str | None] | None = None
+    replace_wrapper: str | None = None
+
+
+def configured_command(policy: dict[str, object], args: list[str], cwd: Path) -> Selection | None:
+    """Match one owner-controlled command without extending generic Python policy."""
+    commands = policy.get("commands", [])
+    if not isinstance(commands, list) or len(commands) > 128:
+        return None
+    for command in commands:
+        try:
+            if not isinstance(command, dict):
+                continue
+            directory = Path(command["cwd"])
+            executable = Path(command["executable"])
+            expected = command["argv"]
+            runner = command["runner"]
+            if (cwd != directory or not directory.is_absolute()
+                    or not executable.is_absolute() or ".." in executable.parts
+                    or not isinstance(expected, list) or not expected
+                    or any(not isinstance(arg, str) or not arg or len(arg) > 512 for arg in expected)
+                    or args[1:] != expected or "/" not in args[0]
+                    or runner not in ("small-run", "medium-run", "large-run", "xlarge-run")):
+                continue
+            script = expected[-1]
+            if (not script.endswith(".py") or script not in command["sha256"]
+                    or any(not re.fullmatch(r"-[BIusS]+", flag) for flag in expected[:-1])):
+                continue
+            supplied = cwd / args[0]
+            if (Path(os.path.normpath(supplied)) != executable or not executable.is_file()
+                    or not os.access(executable, os.X_OK)
+                    or supplied.resolve(strict=True) != executable.resolve(strict=True)):
+                continue
+            if matches(command, cwd):
+                previous = command.get("replace_wrapper")
+                if previous not in (None, "medium-run"):
+                    continue
+                return Selection(str(runner), replace_wrapper=previous)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            continue
+    return None
 
 
 def family(args: list[str]) -> str | None:
@@ -159,7 +199,7 @@ def fingerprint(root: Path, cwd: Path, args: list[str], patterns: list[str]) -> 
 
 def select_job(args: list[str], cwd: str | None) -> Selection | None:
     """Never use a project-supplied policy or execute a command during lookup."""
-    if not cwd or not os.path.isabs(cwd) or not (kind := family(args)):
+    if not args or not cwd or not os.path.isabs(cwd):
         return None
     venv = args[0] in {".venv/bin/python", "./.venv/bin/python"} and args[1:] == ["-m", "pytest"]
     canonical = ["python", "-m", "pytest"] if venv else args
@@ -172,6 +212,12 @@ def select_job(args: list[str], cwd: str | None) -> Selection | None:
         if policy["version"] != 1 or not isinstance(policy["projects"], list):
             return None
         directory = Path(cwd)
+        if directory.resolve(strict=True) != directory:
+            return None
+        if command := configured_command(policy, args, directory):
+            return command
+        if not (kind := family(args)):
+            return None
         for project in policy["projects"]:
             root = Path(project["root"])
             if not checkout(root, directory):

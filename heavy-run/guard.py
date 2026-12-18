@@ -577,7 +577,7 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
             if (available in {Scope.MEDIUM, Scope.LARGE, Scope.XLARGE} and args
                     and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", os.path.basename(args[0]))):
                 files = args[1:]
-                while files and files[0] in {"-B", "-I", "-u", "-s", "-S"}:
+                while files and files[0] in {"-B", "-I", "-u", "-s", "-S", "-Bu"}:
                     files = files[1:]
                 if files and not files[0].startswith("-") and files[0].endswith(".py"):
                     return Scope.DIRECT
@@ -654,7 +654,7 @@ def default_scope(source: str, depth: int, cwd: str | None) -> Scope:
 SIMPLE_JOB = re.compile(
     r"""[ \t]*(?P<cd>cd[ \t]+(?:--[ \t]+)?(?P<dir>/[\w./@+-]+)[ \t]*&&[ \t]*)?"""
     r"""(?:(?P<wrapper>(?:"\$HOME/\.local/bin/[\w-]+-run"|[\w./~-]+-run))[ \t]+)?"""
-    r"""(?P<job>(?:pnpm|python3?|(?:\./)?\.venv/bin/python|cargo|pytest|uv)"""
+    r"""(?P<job>(?:pnpm|(?:[\w./@+-]+/)?(?:python|pypy)(?:\d+(?:\.\d+)?t?)?|cargo|pytest|uv)"""
     r"""(?:[ \t]+(?:[\w@./=+:-]+|'[\w@./=+:-]+'|"[\w@./=+:-]+"))*)[ \t]*"""
 )
 AUTO = '"$HOME/.local/bin/auto-run"'

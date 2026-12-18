@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import subprocess
 import tempfile
@@ -255,6 +256,10 @@ class AdmissionTest(unittest.TestCase):
                 patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
             self.assertEqual(run.reserve(self.heavy, 1), ("heavy-job.scope", "--slice-inherit"))
             wait.assert_called_once()
+        event = json.loads((self.locks / "admissions.jsonl").read_text())
+        self.assertEqual(event["retries"], 1)
+        self.assertIn("슬롯", event["first_block"])
+        self.assertGreaterEqual(event["sleep_ms"], 0)
 
     def test_pool_read_failure_preserves_nominal_policy(self) -> None:
         with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
