@@ -28,7 +28,13 @@ If several jobs grow together, the kernel may terminate a job in the pool,
 including one that started earlier. Check for partial writes before retrying.
 
 Old scopes remain in place. Their full limits count against 38 GiB until
-they exit. During migration a child slice named `-drain.slice` can share
+they exit. If a running scope's limit is lowered, the launcher credits the
+difference only after systemd and the kernel agree on the active scope's
+hard limit, swap is disabled and current usage fits. It checks again on
+each admission. The next job with the same name uses its own profile.
+In `--status`, `outside` shows reserved bytes in MiB for jobs outside the
+pool and pending locks, while `nominal` shows the original profile total.
+During migration a child slice named `-drain.slice` can share
 the remainder using a verified runtime MemoryMax. The allocator never
 lowers the child limit while populated. When no external jobs remain, new
 scopes go straight into the pool. If the child cannot be verified, only

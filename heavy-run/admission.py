@@ -122,23 +122,44 @@ def bridge_limit(path: Path, limit: int) -> bool:
     return number(path / "memory.max") == limit
 
 
-def legacy_memory(units: dict[str, int]) -> int:
-    """Use observed bytes for pressure only. Hard containment reserves full caps."""
+def legacy_limit(name: str, data: dict[str, str], nominal: int, current: int) -> int:
+    """Credit a lower live cap only while the manager and kernel agree."""
+    path = Path(data.get("ControlGroup", ""))
+    if (data.get("ActiveState") != "active" or not path.is_absolute()
+            or ".." in path.parts or path.name != name):
+        return nominal
+    scope = CGROUP / path.relative_to("/")
+    try:
+        limit = number(scope / "memory.max")
+        configured = int(data["MemoryMax"])
+        if (limit == configured and 0 < limit and current <= limit
+                and number(scope / "memory.swap.max") == 0):
+            return limit
+        return max(nominal, limit, configured)
+    except (OSError, KeyError, ValueError):
+        return nominal
+
+
+def legacy_memory(units: dict[str, int]) -> tuple[int, int]:
+    """Read hard reservations and pressure separately, without caching scope names."""
     if not units:
-        return 0
+        return 0, 0
     result = subprocess.run(
-        ["systemctl", "--user", "show", "--property=Id,MemoryCurrent", *units],
+        ["systemctl", "--user", "show",
+         "--property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax", *units],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=4, check=False,
     )
     if result.returncode:
-        return sum(units.values())
+        return sum(units.values()), sum(units.values())
+    limits = units.copy()
     usage = units.copy()
     for block in result.stdout.split("\n\n"):
         data = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         name, current = data.get("Id", ""), data.get("MemoryCurrent", "")
         if name in units and current.isdecimal() and int(current) < 2**64 - 1:
             usage[name] = int(current)
-    return sum(usage.values())
+            limits[name] = legacy_limit(name, data, units[name], usage[name])
+    return sum(limits.values()), sum(usage.values())
 
 
 def headroom(pool: Path) -> tuple[int, float]:
@@ -218,5 +239,7 @@ def sample(pool: Path, busy: set[str], caps: dict[str, int], directory: Path,
     room, psi = headroom(pool)
     # Lock-only requests have no reliable MemoryCurrent yet. They can consume
     # headroom at both the host and the ancestor before our request starts.
-    return Usage(current, pending, sum(legacy.values()) + unseen, sum(caps[u] for u in busy) * MIB,
-                 max(0, room - unseen), psi, legacy_memory(legacy) + unseen, bridge and bool(legacy))
+    reserved, observed = legacy_memory(legacy)
+    nominal = sum(caps[u] for u in busy if u not in legacy) * MIB + reserved
+    return Usage(current, pending, reserved + unseen, nominal,
+                 max(0, room - unseen), psi, observed + unseen, bridge and bool(legacy))

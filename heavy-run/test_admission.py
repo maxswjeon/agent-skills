@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -51,8 +52,7 @@ class AdmissionTest(unittest.TestCase):
         (self.pool / "memory.current").write_text(str(2 * GIB))
         stamp = self.locks / f"{unit}.lock"
         stamp.write_text(str(time.monotonic()))
-        with patch.object(admission, "headroom", return_value=(MAX, 0)), \
-                patch.object(admission, "legacy_memory", return_value=0):
+        with patch.object(admission, "headroom", return_value=(MAX, 0)):
             fresh = admission.sample(self.pool, {unit, "medium-job.scope"}, run.UNIT_MIB, self.locks, {unit})
             self.assertEqual((fresh.current, fresh.pending, fresh.outside), (2*GIB, 23*GIB, 4*GIB))
             self.assertEqual((fresh.room, fresh.outside_current), (MAX-4*GIB, 4*GIB))
@@ -62,6 +62,75 @@ class AdmissionTest(unittest.TestCase):
             stable = admission.sample(self.pool, {unit}, run.UNIT_MIB, self.locks, {unit})
             self.assertEqual(stable.pending, 0)
             self.assertFalse(stable.reason(24 * GIB))
+
+    def legacy_scope(self, unit: str, limit: int, current: int) -> str:
+        scope = self.root / "app.slice" / unit
+        scope.mkdir(parents=True, exist_ok=True)
+        (scope / "memory.max").write_text(str(limit))
+        (scope / "memory.swap.max").write_text("0")
+        return (f"Id={unit}\nActiveState=active\nControlGroup=/app.slice/{unit}\n"
+                f"MemoryMax={limit}\nMemoryCurrent={current}\n")
+
+    def test_verified_live_limits_release_capacity_without_reprofiling(self) -> None:
+        busy = {"heavy-job.scope", "large-job.scope", "medium-job.scope"}
+        (self.pool / "memory.current").write_text(str(GIB))
+        output = "\n".join((
+            self.legacy_scope("heavy-job.scope", 24*GIB, 3*GIB),
+            self.legacy_scope("large-job.scope", 4*GIB, GIB),
+            self.legacy_scope("medium-job.scope", 512*MIB, 94*MIB),
+        ))
+        result = subprocess.CompletedProcess([], 0, output)
+        with patch.object(admission, "CGROUP", self.root), \
+                patch.object(admission, "headroom", return_value=(MAX, 0)), \
+                patch.object(admission.subprocess, "run", return_value=result):
+            view = admission.sample(self.pool, busy, run.UNIT_MIB, self.locks, busy)
+            self.assertTrue(view.bridge)
+            self.assertEqual(MAX - view.outside, 9728*MIB)
+            self.assertEqual(view.outside_current, 4*GIB + 94*MIB)
+            self.assertFalse(view.reason(8*GIB))
+            self.assertTrue(view.reason(9*GIB))
+            # The original medium job exits and its name is reused at full size.
+            result.stdout = self.legacy_scope("medium-job.scope", 4*GIB, 10*MIB)
+            active = {"medium-job.scope"}
+            later = admission.sample(self.pool, active, run.UNIT_MIB, self.locks, active)
+            self.assertEqual(later.outside, 4*GIB)
+            self.assertEqual(run.PROFILES["large-run"].limit, "8G")
+            self.assertEqual(run.PROFILES["medium-run"].limit, "4G")
+
+    def test_never_lend_on_stale_or_unverified_reduction(self) -> None:
+        unit = "medium-job.scope"
+        caps = {unit: 4*GIB}
+        output = self.legacy_scope(unit, 512*MIB, 90*MIB)
+        result = subprocess.CompletedProcess([], 0, output)
+        with patch.object(admission, "CGROUP", self.root), \
+                patch.object(admission.subprocess, "run", return_value=result):
+            self.assertEqual(admission.legacy_memory(caps), (512*MIB, 90*MIB))
+            for value in ("", output.replace("=active", "=inactive"),
+                          output.replace("app.slice", "missing"), output.replace("/app.slice/", "/../"),
+                          output.replace(str(90*MIB), str(600*MIB)),
+                          output.replace(str(512*MIB), str(256*MIB))):
+                result.stdout = value
+                self.assertEqual(admission.legacy_memory(caps)[0], 4*GIB)
+            result.stdout = output
+            (self.root/"app.slice"/unit/"memory.swap.max").write_text("max")
+            self.assertEqual(admission.legacy_memory(caps)[0], 4*GIB)
+            result.returncode = 1
+            self.assertEqual(admission.legacy_memory(caps), (4*GIB, 4*GIB))
+
+    def test_remaining_server_releases_only_its_verified_reduction(self) -> None:
+        unit = "medium-job.scope"
+        (self.pool / "memory.current").write_text(str(8*GIB))
+        output = self.legacy_scope(unit, 512*MIB, 94*MIB)
+        with patch.object(admission, "CGROUP", self.root), \
+                patch.object(admission, "headroom", return_value=(MAX, 0)), \
+                patch.object(admission.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)), \
+                patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
+                patch.object(run, "running_units", return_value={unit}), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "bridge_limit", return_value=True) as limit, \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+            self.assertEqual(run.reserve(self.heavy, 0), ("heavy-job.scope", "--slice=pool-drain.slice"))
+            limit.assert_called_once_with(admission.bridge_path(self.pool), MAX - 512*MIB)
 
     def test_wrong_memory_controller_values_never_enable_pool(self) -> None:
         for key, wanted in (("memory.high", HIGH), ("memory.max", MAX), ("memory.swap.max", 0),
