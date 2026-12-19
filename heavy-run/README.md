@@ -104,6 +104,16 @@ a short admission lock. It releases the admission lock before the job runs.
 If admission is blocked, it releases the locks and rechecks for up to ten
 seconds. Smaller requests may start during that time. Set
 `HEAVY_RUN_WAIT_SECONDS` to an integer from 0 to 60 to adjust the wait.
+
+When two 24 GiB jobs overlap, the second admission must be at least five
+seconds after the first. This applies to `2xlarge-run`, `heavy-run` and
+`auto-run` when it selects that profile. A finished job leaves no cooldown.
+The delay uses the existing wait budget. Capacity and pressure checks still
+take priority at each retry. `--status` shows the effective interval.
+To tune it, put an integer from 2 to 5 in the owner-only regular file
+`~/.config/heavy-run/2xlarge-start-seconds` (mode 0600). Missing or invalid
+settings use five seconds. Changes apply to new requests only.
+
 On timeout the wrapper prints the reason and exits with status 75.
 A child program can also return 75, so
 check the diagnostic before retrying. If the sandbox denies user bus access, request
@@ -348,6 +358,11 @@ counters when available. The private user runtime directory holds
 `heavy-run/admissions.jsonl` with the time, profile, admission result,
 total admission time (`wait_ms`), retry count, time spent sleeping between
 checks (`sleep_ms`), first blocking reason and slice or refusal reason.
+For 24 GiB jobs, `spacing_sleep_ms` is the part of `sleep_ms` spent waiting
+solely for start spacing. The audit's `by_profile.2xlarge.spacing.seconds`
+counts requests by configured interval. It excludes older entries without
+these fields. `admitted_after_wait` and `denied_after_wait` count outcomes
+after a spacing delay. Only `reasons.spacing` counts final spacing refusals.
 Older entries have only total admission time. The log resets at 1 MiB and
 omits command arguments. An admission precedes command execution and
 does not imply a successful launch. The `--stats` report

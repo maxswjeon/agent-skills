@@ -41,6 +41,37 @@ PROFILES = {
 ALIASES = {"light-run": "small-run", "heavy-run": "2xlarge-run"}
 BUDGET_MIB = admission.MAX // admission.MIB
 UNIT_MIB = {unit: p.mib for p in PROFILES.values() for unit in p.units}
+HEAVY_SPACING = 5
+SPACING_REASON = "2xlarge start spacing"
+
+
+def heavy_spacing() -> int:
+    """Allow the owner to tune start spacing independently of memory limits."""
+    from measured_jobs import read_file
+
+    path = Path.home() / ".config/heavy-run/2xlarge-start-seconds"
+    try:
+        meta = path.lstat()
+        if meta.st_uid == os.getuid() and not meta.st_mode & 0o077:
+            seconds = int(read_file(path, 16))
+            if admission.START_SECONDS <= seconds <= HEAVY_SPACING:
+                return seconds
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return HEAVY_SPACING
+
+
+def spacing_left(directory: Path, busy: set[str], seconds: int) -> float:
+    """Check only occupied slots. A completed short job leaves no cooldown."""
+    for unit in busy.intersection(PROFILES["2xlarge-run"].units):
+        with (directory / f"{unit}.lock").open("rb") as stream:
+            stamp = stream.read(64)
+        # Admission accounts for missing stamps and unobserved scopes separately.
+        if stamp:
+            age = time.monotonic() - float(stamp)
+            if 0 <= age < seconds:
+                return seconds - age
+    return 0.0
 
 
 def running_units() -> set[str]:
@@ -67,7 +98,7 @@ def runtime_dir() -> Path:
     return Path(runtime) / "heavy-run"
 
 
-def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
+def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, str, float]:
     directory = runtime_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
@@ -77,7 +108,7 @@ def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
         try:
             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return None, "admission lock busy"
+            return None, "admission lock busy", 0.0
         busy = set()
         available = {}
         for unit in UNIT_MIB:
@@ -117,12 +148,18 @@ def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
             if view is not None and pool is not None:
                 events = dict(line.split() for line in (pool / "memory.events").read_text().splitlines())
                 info += f" high_events={events.get('high', '?')} oom_kill={events.get('oom_kill', '?')}"
-            return "status", info
+            return "status", f"{info} 2xlarge_spacing={spacing}s", 0.0
         chosen = next((u for u in profile.units[:slots] if u not in busy), None)
         if chosen is None or len(busy.intersection(profile.units)) >= slots:
             reason = f"슬롯 {slots}개가 모두 사용 중입니다."
         if reason or chosen is None:
-            return None, f"{reason} ({info} requested={profile.mib} MiB)"
+            return None, f"{reason} ({info} requested={profile.mib} MiB)", 0.0
+        # Under the same gate as the monotonic grant timestamp below. Never
+        # hold a slot during a delay or substitute a smaller profile.
+        if spacing:
+            remaining = spacing_left(directory, busy, spacing)
+            if remaining > 0:
+                return None, f"{SPACING_REASON} ({info} interval={spacing}s)", remaining
         if view is not None and pool is not None:
             child = admission.bridge_path(pool)
             if view.bridge or (not view.outside and child.exists()):
@@ -136,7 +173,7 @@ def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
                     if verified:
                         boundary = f"--slice={child.name}"
                     elif used + profile.mib > BUDGET_MIB:
-                        return None, f"legacy reservations ({info} requested={profile.mib} MiB)"
+                        return None, f"legacy reservations ({info} requested={profile.mib} MiB)", 0.0
         slot = available[chosen]
         slot.seek(0)
         slot.truncate()
@@ -145,16 +182,19 @@ def attempt(profile: Profile, status: bool = False) -> tuple[str | None, str]:
         # Keep the same open file description alive past ExitStack and exec.
         inherited = os.dup(available[chosen].fileno())
         os.set_inheritable(inherited, True)
-        return chosen, boundary
+        return chosen, boundary, 0.0
 
 
 def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
-           retries: int, slept: float, first_block: str | None, learning: str) -> None:
+           retries: int, slept: float, first_block: str | None, learning: str,
+           spacing: int, spacing_slept: float) -> None:
     """Bounded local diagnostics. Never record arguments, paths or child output."""
     event = {"time": int(time.time()), "profile": profile.base, "admitted": bool(unit),
              "wait_ms": round(elapsed * 1000), "reason": detail.split(" (", 1)[0],
              "retries": retries, "sleep_ms": round(slept * 1000), "first_block": first_block,
              "learning": learning}
+    if spacing:
+        event.update(spacing_seconds=spacing, spacing_sleep_ms=round(spacing_slept * 1000))
     path = runtime_dir() / "admissions.jsonl"
     try:
         with path.open("a") as stream:
@@ -173,21 +213,27 @@ def reserve(profile: Profile, wait: float, status: bool = False,
     delay = 0.1
     retries = 0
     slept = 0.0
+    spacing = heavy_spacing() if status or profile == PROFILES["2xlarge-run"] else 0
+    spacing_slept = 0.0
     first_block = None
     while True:
-        unit, detail = attempt(profile, status)
+        unit, detail, spacing_left_s = attempt(profile, status, spacing)
         remaining = deadline - time.monotonic()
         if unit or remaining <= 0:
             if not status:
-                record(profile, unit, detail, time.monotonic() - start, retries, slept, first_block, learning)
+                record(profile, unit, detail, time.monotonic() - start, retries, slept, first_block,
+                       learning, spacing, spacing_slept)
             return unit, detail
         # Neither the admission lock nor a job slot is held during a wait.
         if not retries:
             first_block = detail.split(" (", 1)[0]
         retries += 1
         before = time.monotonic()
-        time.sleep(min(delay, remaining))
-        slept += time.monotonic() - before
+        time.sleep(min(delay, remaining, spacing_left_s or delay))
+        pause = time.monotonic() - before
+        slept += pause
+        if spacing_left_s:
+            spacing_slept += pause
         delay = min(1.0, delay * 2)
 
 

@@ -18,7 +18,7 @@ if __name__ == "__main__":
 
 import admission
 import history
-from run_profiles import PROFILES, runtime_dir
+from run_profiles import PROFILES, SPACING_REASON, runtime_dir
 
 HOME = Path.home()
 T3 = HOME / ".t3/userdata"
@@ -29,7 +29,7 @@ WRAPPER = re.compile(r"\b(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|
 REJECTION = re.compile(
     r"(?:^|\s)(?:(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|auto)-run: )?"
     r"(슬롯 \d+개가 모두 사용 중|공용 한도 38 GiB 초과|host or ancestor headroom|"
-    r"memory pressure|34 GiB admission threshold|legacy reservations|admission lock busy)"
+    rf"memory pressure|34 GiB admission threshold|legacy reservations|admission lock busy|{re.escape(SPACING_REASON)})"
 )
 LIMIT = 16 * 1024**2
 
@@ -108,7 +108,7 @@ def paths(since: float, coverage: Counter) -> Iterator[tuple[str, Path]]:
 def reason(detail: str) -> str:
     for prefix, category in (("슬롯", "slots"), ("공용 한도", "budget"), ("legacy", "legacy"),
                              ("memory pressure", "psi"), ("host or ancestor", "headroom"),
-                             ("34 GiB", "threshold"), ("admission lock", "lock")):
+                             ("34 GiB", "threshold"), ("admission lock", "lock"), (SPACING_REASON, "spacing")):
         if detail.startswith(prefix):
             return category
     return "other"
@@ -152,7 +152,7 @@ class Window:
         for key, values in self.sources.items():
             counts[key] = {"outcomes": sum(values.values()), "failed": sum(values.values()) - values["ok"],
                            "denied": sum(values[c] for c in ("slots", "budget", "legacy", "psi", "headroom",
-                                                             "threshold", "lock")), "breakdown": values}
+                                                             "threshold", "lock", "spacing")), "breakdown": values}
         return {"commands": counts, "provider_hook_blocks": self.hooks,
                 "admissions": waits(self.admissions),
                 "by_profile": {name: waits([e for e in self.admissions if e["profile"] == base])
@@ -311,7 +311,7 @@ def waits(events: list[dict]) -> dict:
     exact = [e for e in events if "retries" in e]
     slow = [e for e in events if e["wait_ms"] >= 1000]
     denied = [e for e in events if not e["admitted"]]
-    return {
+    result: dict = {
         "n": len(events), "denied": len(denied), "reasons": Counter(reason(e["reason"]) for e in denied),
         "learning_admitted": Counter(e.get("learning", "unknown") for e in events if e["admitted"]),
         "learning_denied": Counter(e.get("learning", "unknown") for e in denied),
@@ -325,6 +325,17 @@ def waits(events: list[dict]) -> dict:
         "first_blocks": Counter(reason(e["first_block"]) for e in exact if e.get("first_block")),
         "sleep_ms": sum(e["sleep_ms"] for e in exact),
     }
+    measured = [e for e in events if type(e.get("spacing_seconds")) is int
+                and type(e.get("spacing_sleep_ms")) is int]
+    if measured:
+        held = [e for e in measured if e["spacing_sleep_ms"] > 0]
+        result["spacing"] = {
+            "seconds": Counter(e["spacing_seconds"] for e in measured),
+            "sleep_ms": sum(e["spacing_sleep_ms"] for e in held),
+            "admitted_after_wait": sum(e["admitted"] for e in held),
+            "denied_after_wait": sum(not e["admitted"] for e in held),
+        }
+    return result
 
 
 def main() -> None:

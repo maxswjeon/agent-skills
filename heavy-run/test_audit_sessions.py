@@ -36,6 +36,32 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(audit.classify(True, True, "Running as unit: x\n" + text, 75), "other_failure")
         self.assertEqual(audit.classify(True, True, "Failed to connect to user bus", 1), "bus")
 
+    def test_spacing_separates_wait_from_final_refusal(self) -> None:
+        message = "2xlarge-run: 2xlarge start spacing (interval=5s) (wait=1s)"
+        self.assertEqual(audit.classify(True, True, message, 75), "spacing")
+        self.assertEqual(audit.classify(True, True, message, 1), "other_failure")
+        window = audit.Window()
+        window.sources["union"]["spacing"] = 1
+        window.admissions = [
+            {"profile": "heavy-job", "admitted": True, "wait_ms": 100},
+            {"profile": "heavy-job", "admitted": True, "wait_ms": 5100, "spacing_seconds": 5,
+             "spacing_sleep_ms": 2590, "retries": 6, "first_block": "host or ancestor headroom", "sleep_ms": 4900},
+            {"profile": "heavy-job", "admitted": False, "wait_ms": 1000, "spacing_seconds": 5,
+             "reason": "2xlarge start spacing", "spacing_sleep_ms": 980, "retries": 3,
+             "sleep_ms": 980, "first_block": "2xlarge start spacing"},
+            {"profile": "heavy-job", "admitted": False, "wait_ms": 10000, "spacing_seconds": 4,
+             "reason": "34 GiB admission threshold", "spacing_sleep_ms": 300, "retries": 9,
+             "sleep_ms": 9500, "first_block": "2xlarge start spacing"},
+        ]
+        report = window.report()
+        self.assertEqual(report["commands"]["union"]["denied"], 1)
+        jobs = report["by_profile"]["2xlarge"]
+        self.assertEqual(jobs["reasons"], {"spacing": 1, "threshold": 1})
+        self.assertEqual(jobs["sleep_ms"], 15380)
+        self.assertEqual(jobs["spacing"], {"seconds": {5: 2, 4: 1}, "sleep_ms": 3870,
+                                           "admitted_after_wait": 1, "denied_after_wait": 2})
+        self.assertNotIn("spacing", audit.waits(window.admissions[:1]))
+
     def test_snapshots_and_mirrors_never_add_an_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

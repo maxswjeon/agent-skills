@@ -244,6 +244,115 @@ class AdmissionTest(unittest.TestCase):
                 for fd in fds:
                     os.close(fd)
 
+    def test_stagger_only_overlapping_heavy_grants(self) -> None:
+        (self.pool / "memory.events").write_text("high 0\noom_kill 0\n")
+        unit = self.heavy.units[1]
+        stamp = self.locks / f"{unit}.lock"
+        stamp.write_text("97.0")
+        view = Usage(GIB, 0, 0, 24*GIB, MAX, 0)
+        busy = {unit}
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), HOME=str(self.root)), \
+                patch.object(run, "running_units", return_value=busy), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "sample", return_value=view) as sample, \
+                patch.object(time, "monotonic", return_value=100.0) as clock, \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+            blocked, detail = run.reserve(self.heavy, 0)
+            self.assertIsNone(blocked)
+            self.assertIn("2xlarge start spacing", detail)
+            self.assertEqual(stamp.read_text(), "97.0")
+            self.assertIn("2xlarge_spacing=5s", run.reserve(self.medium, 0, True)[1])
+            self.assertEqual(run.reserve(self.medium, 0)[0], "medium-job.scope")
+            busy.clear()
+            self.assertEqual(run.reserve(self.heavy, 0)[0], "heavy-job.scope")
+            busy.add(unit)
+            clock.return_value = 102.0
+            self.assertEqual(run.reserve(self.heavy, 0)[0], "heavy-job.scope")
+            clock.return_value = 103.0
+            stamp.write_text("102.0")
+            sample.return_value = Usage(HIGH, 0, 0, 24*GIB, MAX, 0)
+            self.assertIn("threshold", run.reserve(self.heavy, 0)[1])
+            busy.add("heavy-job.scope")
+            self.assertIn("슬롯", run.reserve(self.heavy, 0)[1])
+
+    def test_spacing_sleep_releases_locks_and_obeys_original_deadline(self) -> None:
+        unit = self.heavy.units[0]
+        (self.locks / f"{unit}.lock").write_text("97.25")
+        now = 100.0
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            for name in ("admission", "heavy-job-2.scope", "medium-job.scope"):
+                with (self.locks / f"{name}.lock").open("a") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now += seconds
+
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), HOME=str(self.root)), \
+                patch.object(run, "running_units", return_value=set()), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "sample", return_value=Usage(GIB, 0, 0, 24*GIB, MAX, 0)), \
+                patch.object(time, "monotonic", side_effect=lambda: now), \
+                patch.object(time, "sleep", side_effect=advance), \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"), \
+                (self.locks / f"{unit}.lock").open("rb") as slot:
+            fcntl.flock(slot, fcntl.LOCK_EX)
+            self.assertIsNone(run.reserve(self.heavy, 1)[0])
+            self.assertAlmostEqual(now, 101.0)
+            self.assertEqual(run.reserve(self.heavy, 10)[0], "heavy-job-2.scope")
+            self.assertAlmostEqual(now, 102.25)
+        denied, admitted = map(json.loads, (self.locks / "admissions.jsonl").read_text().splitlines())
+        self.assertEqual(denied["spacing_sleep_ms"], 1000)
+        self.assertEqual(admitted["spacing_sleep_ms"], 1250)
+        self.assertEqual(admitted["sleep_ms"], 1250)
+        self.assertEqual(admitted["first_block"], "2xlarge start spacing")
+
+    def test_capacity_first_then_spacing_until_early_exit(self) -> None:
+        unit = self.heavy.units[0]
+        (self.locks / f"{unit}.lock").write_text("100")
+        (self.pool / unit).mkdir()
+        (self.pool / unit / "memory.current").write_text(str(GIB))
+        (self.pool / "memory.current").write_text(str(GIB))
+        now = 101.95
+        busy = {unit}
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+            if now > 102.1:
+                busy.clear()
+
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), HOME=str(self.root)), \
+                patch.object(run, "running_units", return_value=busy), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "headroom", return_value=(64 * GIB, 0)), \
+                patch.object(time, "monotonic", side_effect=lambda: now), \
+                patch.object(time, "sleep", side_effect=advance), \
+                patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+            self.assertEqual(run.reserve(self.heavy, 10)[0], unit)
+        event = json.loads((self.locks / "admissions.jsonl").read_text())
+        self.assertIn("threshold", event["first_block"])
+        self.assertEqual((event["sleep_ms"], event["spacing_sleep_ms"]), (300, 200))
+        self.assertEqual(event["spacing_seconds"], 5)
+
+    def test_spacing_setting_is_bounded_private_and_optional(self) -> None:
+        path = self.root / ".config/heavy-run/2xlarge-start-seconds"
+        path.parent.mkdir(parents=True)
+        with patch.dict(os.environ, HOME=str(self.root)):
+            self.assertEqual(run.heavy_spacing(), 5)
+            path.touch(mode=0o600)
+            for value in ("0", "6", "bad", "9" * 80):
+                path.write_text(value)
+                self.assertEqual(run.heavy_spacing(), 5)
+            path.write_text("3\n")
+            path.chmod(0o600)
+            self.assertEqual(run.heavy_spacing(), 3)
+            path.chmod(0o666)
+            self.assertEqual(run.heavy_spacing(), 5)
+            path.rename(self.root / "other")
+            (self.root / "other").chmod(0o600)
+            path.symlink_to(self.root / "other")
+            self.assertEqual(run.heavy_spacing(), 5)
+
     def test_wait_does_not_block_other_profiles_or_execute(self) -> None:
         def check_free(_: float) -> None:
             for name in ("admission", "heavy-job.scope", "medium-job.scope"):
